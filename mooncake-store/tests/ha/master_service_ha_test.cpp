@@ -1321,6 +1321,231 @@ TEST_F(MasterServiceHATest,
     EXPECT_TRUE(NeedMemoryEvictionForTesting(service));
 }
 
+TEST_F(MasterServiceHATest, RecoveredMemorySurvivesObjectUpsertBeforeRemount) {
+    auto config = MakeStrictHAConfig();
+    config.default_kv_lease_ttl = 0;
+    MasterService service(config);
+    MasterServiceTestPeer peer(service);
+    ASSERT_EQ(peer.SetBatchOpLogBackendForTesting(
+                  std::make_shared<FakeBatchHaKvBackend>()),
+              ErrorCode::OK);
+    ObjectStorageConfig storage;
+    storage.enabled = true;
+    storage.target = {
+        "s3", "https://example.test", "bucket", "region", "prefix", true};
+    peer.EnableObjectRecordsForTesting(storage);
+    const std::string key = "recovered", endpoint = "recover-memory";
+    auto original = MakeStandbyObject(key, endpoint);
+    original.metadata.replicas.front()
+        .get_memory_descriptor()
+        .buffer_descriptor.buffer_address_ = kDefaultSegmentBase;
+    ASSERT_TRUE(service.RestoreFromStandbySnapshot(
+        {original}, 0, {MakeStandbyMemorySegment(endpoint)}));
+    ReplicateConfig object;
+    object.replica_num = 0;
+    object.os_replica_num = 1;
+    const auto writer = generate_uuid();
+    auto early = service.UpsertStart(writer, key, kDefaultTenant, 64, object);
+    ASSERT_FALSE(early);
+    EXPECT_EQ(early.error(), ErrorCode::REPLICA_IS_NOT_READY);
+    ASSERT_TRUE(service.ReMountSegment({MakeSegment(endpoint)}, writer));
+    EXPECT_TRUE(service.UpsertStart(writer, key, kDefaultTenant, 64, object));
+}
+
+enum class AbandonedWrite { Expiry, InvalidMemory, Preemption, StalePut };
+class AbandonedObjectUpsertTest
+    : public MasterServiceHATest,
+      public ::testing::WithParamInterface<AbandonedWrite> {};
+
+TEST_P(AbandonedObjectUpsertTest, StaysRemovedAfterReplay) {
+    const auto scenario = GetParam();
+    const bool preempt = scenario == AbandonedWrite::Preemption;
+    const std::string key = "replacement";
+    auto config = MakeStrictHAConfig();
+    MasterService service(config);
+    MasterServiceTestPeer peer(service);
+    auto backend = std::make_shared<FakeBatchHaKvBackend>();
+    auto* log = InstallGatedWriter(service, backend);
+    ObjectStorageConfig storage;
+    storage.enabled = true;
+    storage.target = {
+        "s3", "https://example.test", "bucket", "region", "prefix", true};
+    peer.EnableObjectRecordsForTesting(storage);
+    const auto segment = PrepareSimpleSegment(service, "replacement-memory");
+    const auto writer = segment.client_id;
+    ReplicateConfig memory;
+    memory.replica_num = 1;
+    ReplicateConfig object;
+    object.replica_num = 0;
+    object.os_replica_num = 1;
+    auto original = service.PutStart(writer, key, kDefaultTenant, 64, object);
+    ASSERT_TRUE(original);
+    ASSERT_EQ(original->size(), 1u);
+    ASSERT_TRUE(original->front().object_write_attempt.has_value());
+    const auto& committed = *original->front().object_write_attempt;
+    ASSERT_TRUE(service.PutEnd(writer, ObjectMeta{key, std::nullopt, committed},
+                               kDefaultTenant, ReplicaType::ALL));
+    auto replacement = service.UpsertStart(
+        writer, key, kDefaultTenant, 64,
+        (preempt || scenario == AbandonedWrite::StalePut) ? object : memory);
+    ASSERT_TRUE(replacement);
+    ASSERT_EQ(replacement->size(), 1u);
+    ASSERT_TRUE(replacement->front().object_write_attempt.has_value());
+    const auto attempt = *replacement->front().object_write_attempt;
+
+    StandbyMetadataStore standby;
+    OpLogApplier applier(&standby, config.cluster_id);
+    OpLogBatchStandbyReader reader(config.cluster_id, *backend, applier);
+    ASSERT_EQ(reader.PollOnce().error, ErrorCode::OK);
+    ASSERT_TRUE(standby.GetMetadata(kDefaultTenant.value(), key));
+
+    if (preempt) {
+        // Case A cannot reserve the replacement after revoking the old attempt.
+        auto result = service.UpsertStart(writer, key, kDefaultTenant,
+                                          kStrictTenantQuotaBytes + 1, memory);
+        ASSERT_FALSE(result);
+        EXPECT_EQ(result.error(), ErrorCode::TENANT_QUOTA_EXCEEDED);
+    } else if (scenario == AbandonedWrite::StalePut) {
+        {
+            MasterServiceTestPeer::MetadataAccessorRW current(
+                &service, {kDefaultTenant, key});
+            current.Get().put_start_time -=
+                std::chrono::seconds(config.put_start_discard_timeout_sec + 1);
+        }
+        auto prefix = reader.GetLastAppliedDurablePrefix();
+        ASSERT_TRUE(prefix);
+        ASSERT_TRUE(log->PauseCallbacksAfter(prefix->last_seq));
+        auto next = std::async(std::launch::async, [&] {
+            return service.PutStart(writer, key, kDefaultTenant,
+                                    kStrictTenantQuotaBytes + 1, memory);
+        });
+        // The callback still owns the old generation. Admission must wait.
+        EXPECT_TRUE(log->WaitForSubmittedCount(prefix->last_seq + 1,
+                                               std::chrono::seconds(2)));
+        EXPECT_EQ(next.wait_for(std::chrono::milliseconds(0)),
+                  std::future_status::timeout);
+        log->ResumeCallbacks();
+        auto result = next.get();
+        ASSERT_FALSE(result);
+        EXPECT_EQ(result.error(), ErrorCode::TENANT_QUOTA_EXCEEDED);
+    } else {
+        auto prefix = reader.GetLastAppliedDurablePrefix();
+        ASSERT_TRUE(prefix);
+        ASSERT_TRUE(log->PauseCallbacksAfter(prefix->last_seq));
+        auto now = std::chrono::system_clock::now();
+        if (scenario == AbandonedWrite::InvalidMemory) {
+            PrepareUnmountSegmentForTesting(service, segment.segment_id);
+        } else {
+            now += std::chrono::hours(24);
+        }
+        peer.DiscardExpiredProcessingReplicas(kDefaultTenant, now);
+        auto late = std::async(std::launch::async, [&] {
+            return service.UpsertEnd(writer,
+                                     ObjectMeta{key, std::nullopt, attempt},
+                                     kDefaultTenant, ReplicaType::ALL);
+        });
+        EXPECT_EQ(late.wait_for(std::chrono::seconds(2)),
+                  std::future_status::ready);
+        if (scenario == AbandonedWrite::Expiry) {
+            // Invalidate the memory handle between append and finalization.
+            PrepareUnmountSegmentForTesting(service, segment.segment_id);
+        }
+        log->ResumeCallbacks();
+        auto result = late.get();
+        ASSERT_FALSE(result);
+        EXPECT_EQ(result.error(), scenario == AbandonedWrite::InvalidMemory
+                                      ? ErrorCode::OBJECT_NOT_FOUND
+                                      : ErrorCode::OBJECT_REPLICA_BUSY);
+        ASSERT_TRUE(log->RunCallbacksThrough(prefix->last_seq + 1));
+    }
+    auto live = service.GetReplicaList(key, kDefaultTenant);
+    ASSERT_FALSE(live);
+    EXPECT_EQ(live.error(), ErrorCode::OBJECT_NOT_FOUND);
+    ASSERT_EQ(reader.PollOnce().error, ErrorCode::OK);
+    EXPECT_FALSE(standby.GetMetadata(kDefaultTenant.value(), key));
+    MasterServiceTestPeer::MetadataAccessorRO accessor(
+        &service, MasterServiceTestPeer::ObjectIdentity{kDefaultTenant, key});
+    EXPECT_FALSE(accessor.IsPublished());
+    auto old = standby.FindObjectUpload(committed.token);
+    ASSERT_TRUE(old);
+    EXPECT_EQ(old->phase, ObjectUploadPhase::RETIRED);
+    if (preempt) {
+        auto abandoned = standby.FindObjectUpload(attempt.token);
+        ASSERT_TRUE(abandoned);
+        EXPECT_EQ(abandoned->phase, ObjectUploadPhase::RETIRED);
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(HA, AbandonedObjectUpsertTest,
+                         ::testing::Values(AbandonedWrite::Expiry,
+                                           AbandonedWrite::InvalidMemory,
+                                           AbandonedWrite::Preemption,
+                                           AbandonedWrite::StalePut));
+
+// Keep the callback blocked after the log is durable: Remove must not report
+// success while a subsequent Put would still find the old publication.
+TEST_F(MasterServiceHATest, DuplicateObjectCompletionWaitsWithoutAppending) {
+    for (const auto outcome :
+         {ObjectUploadOutcome::COMPLETE, ObjectUploadOutcome::UNKNOWN,
+          ObjectUploadOutcome::NOT_WRITTEN}) {
+        SCOPED_TRACE(static_cast<int>(outcome));
+        auto config = MakeStrictHAConfig();
+        MasterService service(config);
+        MasterServiceTestPeer peer(service);
+        auto backend = std::make_shared<BlockingBatchHaKvBackend>();
+        auto* log = InstallGatedWriter(service, backend);
+        ObjectStorageConfig storage;
+        storage.enabled = true;
+        storage.target = {
+            "s3", "https://example.test", "bucket", "region", "prefix", true};
+        peer.EnableObjectRecordsForTesting(storage);
+        const auto writer = generate_uuid();
+        ReplicateConfig placement;
+        placement.replica_num = 0;
+        placement.os_replica_num = 1;
+        auto targets = service.PutStart(writer, "duplicate", kDefaultTenant, 64,
+                                        placement);
+        ASSERT_TRUE(targets);
+        const auto name =
+            targets->front().get_object_storage_descriptor().object_key;
+        OpLogBatchStorage batches(config.cluster_id, *backend);
+        DurablePrefix before;
+        ASSERT_EQ(batches.ReadDurablePrefix(before), ErrorCode::OK);
+        backend->BlockTxn();
+        auto first = std::async(std::launch::async, [&] {
+            return service.FinishObjectStorageUpload(writer, name, outcome,
+                                                     kDefaultTenant);
+        });
+        struct Release {
+            BlockingBatchHaKvBackend& backend;
+            ~Release() { backend.AllowTxn(); }
+        } release{*backend};
+        ASSERT_TRUE(backend->WaitForBlockedTxn());
+        auto duplicate = std::async(std::launch::async, [&] {
+            return service.FinishObjectStorageUpload(writer, name, outcome,
+                                                     kDefaultTenant);
+        });
+        EXPECT_EQ(duplicate.wait_for(std::chrono::milliseconds(50)),
+                  std::future_status::timeout);
+        // One authorization and one state transition; the duplicate must not
+        // consume another log slot even while the first transition is pending.
+        EXPECT_FALSE(
+            log->WaitForSubmittedCount(3, std::chrono::milliseconds(50)));
+        backend->AllowTxn();
+        ASSERT_TRUE(first.get());
+        ASSERT_TRUE(duplicate.get());
+        ASSERT_TRUE(service.FinishObjectStorageUpload(writer, name, outcome,
+                                                      kDefaultTenant));
+        // Once the upload is known finished, an older UNKNOWN is also a no-op.
+        if (outcome != ObjectUploadOutcome::UNKNOWN)
+            ASSERT_TRUE(service.FinishObjectStorageUpload(
+                writer, name, ObjectUploadOutcome::UNKNOWN, kDefaultTenant));
+        DurablePrefix after;
+        ASSERT_EQ(batches.ReadDurablePrefix(after), ErrorCode::OK);
+        EXPECT_EQ(after.last_seq, before.last_seq + 1);
+    }
+}
+
 TEST_F(MasterServiceHATest, RestoreFromStandbyPreservesMemoryBufferDescriptor) {
     MasterService service(
         MasterServiceConfig::builder().set_enable_ha(false).build());
@@ -1515,10 +1740,10 @@ TEST_F(MasterServiceHATest, BatchPromotionRejectsCrossChunkOverlap) {
     EXPECT_EQ(2u, handoff.metadata_store->GetKeyCount());
     EXPECT_TRUE(handoff.metadata_store->Exists(first.tenant_id, first.key));
     EXPECT_TRUE(handoff.metadata_store->Exists(second.tenant_id, second.key));
-    EXPECT_EQ(
-        HasMetadataEntryForTesting(service, kDefaultTenant, first.key) +
-            HasMetadataEntryForTesting(service, kDefaultTenant, second.key),
-        1);
+    EXPECT_FALSE(
+        HasMetadataEntryForTesting(service, kDefaultTenant, first.key));
+    EXPECT_FALSE(
+        HasMetadataEntryForTesting(service, kDefaultTenant, second.key));
 }
 
 TEST_F(MasterServiceHATest,
