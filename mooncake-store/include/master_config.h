@@ -11,6 +11,7 @@
 #include "config_helper.h"
 #include "ha/oplog/oplog_batch_config.h"
 #include "types.h"
+#include "config/object_storage_config.h"
 
 namespace mooncake {
 
@@ -130,6 +131,9 @@ struct MasterConfig {
     int32_t etcd_max_send_message_bytes = 2 * 1024 * 1024;
 
     // OpLog store configuration
+    // 这是 Master 的对象副本配置入口。连同 HA 参数向下传递给运行时，
+    // 使普通启动和接任时都校验同一个对象目标。
+    ObjectStorageConfig object_storage;
     bool enable_oplog = false;
     bool weight_management_oplog_capability_confirmed = false;
     uint64_t weight_import_idle_timeout_ms = 5 * 60 * 1000;
@@ -273,6 +277,7 @@ class MasterServiceSupervisorConfig {
     int64_t ha_leader_lease_ttl_sec = DEFAULT_MASTER_VIEW_LEASE_TTL_SEC;
     std::string etcd_endpoints = "0.0.0.0:2379";
     // OpLog store configuration
+    ObjectStorageConfig object_storage;
     bool enable_oplog = false;
     bool weight_management_oplog_capability_confirmed = false;
     uint64_t weight_import_idle_timeout_ms = 5 * 60 * 1000;
@@ -419,6 +424,8 @@ class MasterServiceSupervisorConfig {
             config.ha_redis_expected_replicas_per_shard;
         ha_backend_connstring = ResolveConfiguredHABackendConnstring(
             ha_backend_type, config.ha_backend_connstring, etcd_endpoints);
+        // 监督进程要在成为主节点前初始化对象目标；复制整个配置也保留容量和回收限制。
+        object_storage = config.object_storage;
         enable_oplog = config.enable_oplog;
         weight_management_oplog_capability_confirmed =
             config.weight_management_oplog_capability_confirmed;
@@ -619,6 +626,7 @@ class WrappedMasterServiceConfig {
     std::string ha_backend_connstring;
     uint32_t ha_redis_expected_replicas_per_shard = 0;
     // OpLog store configuration
+    ObjectStorageConfig object_storage;
     bool enable_oplog = false;
     bool weight_management_oplog_capability_confirmed = false;
     uint64_t weight_import_idle_timeout_ms = 5 * 60 * 1000;
@@ -723,6 +731,8 @@ class WrappedMasterServiceConfig {
         ha_backend_connstring = ResolveConfiguredHABackendConnstring(
             ha_backend_type, config.ha_backend_connstring,
             config.etcd_endpoints);
+        // 将监督配置传给受 RPC 包装的服务。换主后再建服务时使用同一组对象参数。
+        object_storage = config.object_storage;
         enable_oplog = config.enable_oplog;
         weight_management_oplog_capability_confirmed =
             config.weight_management_oplog_capability_confirmed;
@@ -857,6 +867,7 @@ class WrappedMasterServiceConfig {
         ha_backend_connstring = ResolveConfiguredHABackendConnstring(
             ha_backend_type, config.ha_backend_connstring,
             config.etcd_endpoints);
+        object_storage = config.object_storage;
         enable_oplog = config.enable_oplog;
         weight_management_oplog_capability_confirmed =
             config.weight_management_oplog_capability_confirmed;
@@ -1345,6 +1356,7 @@ class MasterServiceConfig {
     std::string ha_backend_connstring;
     uint32_t ha_redis_expected_replicas_per_shard = 0;
     // OpLog store configuration
+    ObjectStorageConfig object_storage;
     bool enable_oplog = false;
     bool weight_management_oplog_capability_confirmed = false;
     uint64_t weight_import_idle_timeout_ms = 5 * 60 * 1000;
@@ -1445,6 +1457,8 @@ class MasterServiceConfig {
         ha_redis_expected_replicas_per_shard =
             config.ha_redis_expected_replicas_per_shard;
         ha_backend_connstring = config.ha_backend_connstring;
+        // 实际服务用这份配置校验写入、对象目标和回收，无需从参数层重新读取。
+        object_storage = config.object_storage;
         enable_oplog = config.enable_oplog;
         weight_management_oplog_capability_confirmed =
             config.weight_management_oplog_capability_confirmed;

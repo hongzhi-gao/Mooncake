@@ -176,6 +176,9 @@ struct OrderedOpLogWriter::Impl {
     bool running{false};
     bool stop_requested{false};
     bool callback_stop_requested{false};
+    // 关闭等待与关闭写入线程分开。前者先解除挂起 RPC，已经接收的日志
+    // 和它们的持久化回调仍有机会继续完成。
+    bool durability_waits_cancelled{false};
     ErrorCode last_error{ErrorCode::OK};
     uint64_t retry_count{0};
     uint64_t runtime_owner{0};
@@ -313,7 +316,9 @@ OrderedOpLogWriter::Commit(Reservation&& reservation, OpLogEntry entry,
     if (impl_->terminal_state.has_value()) {
         return reject_reservation(impl_->terminal_state->error);
     }
-    if (impl_->stop_requested) {
+    // 预留槽位可能早于关闭。提交时再次检查，防止手里已有 reservation
+    // 的调用者在取消持久化等待后插入一条新日志。
+    if (impl_->stop_requested || impl_->durability_waits_cancelled) {
         return reject_reservation(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     }
     std::string reason;
@@ -368,7 +373,8 @@ OrderedOpLogWriter::CommitBatch(Reservation&& reservation,
     if (impl_->terminal_state.has_value()) {
         return reject_reservation(impl_->terminal_state->error);
     }
-    if (impl_->stop_requested) {
+    // 整批提交与单条提交的关闭规则一致。取消后即使已预约批次，也不会接新数据。
+    if (impl_->stop_requested || impl_->durability_waits_cancelled) {
         return reject_reservation(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     }
     for (const auto& entry : entries) {
@@ -429,7 +435,9 @@ async_simple::Future<ErrorCode> OrderedOpLogWriter::AwaitDurable(
         return async_simple::makeReadyFuture<ErrorCode>(
             ErrorCode{impl_->terminal_state->error});
     }
-    if (impl_->stop_requested) {
+    // 已写入的序号可立即成功；仍需等后端的请求在关闭时收到明确错误，
+    // 这样 End、Remove 等调用能退出而不假装已经提交。
+    if (impl_->stop_requested || impl_->durability_waits_cancelled) {
         return async_simple::makeReadyFuture<ErrorCode>(
             ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     }
@@ -437,6 +445,21 @@ async_simple::Future<ErrorCode> OrderedOpLogWriter::AwaitDurable(
     auto future = promise.getFuture();
     impl_->durable_waiters.emplace(sequence, std::move(promise));
     return future;
+}
+
+// 取出未覆盖的等待者，再在锁外通知。通知可能执行 RPC 后续逻辑，
+// 锁外完成能避免它和日志状态更新互相等待。
+void OrderedOpLogWriter::CancelDurabilityWaits() {
+    Impl::DurableWaiters waiters;
+    {
+        std::lock_guard lock(impl_->mutex);
+        impl_->durability_waits_cancelled = true;
+        impl_->accepting = false;
+        waiters.swap(impl_->durable_waiters);
+        impl_->PublishRuntime();
+    }
+    Impl::CompleteWaiters(std::move(waiters),
+                          ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
 }
 
 bool OrderedOpLogWriter::IsAccepting() const {
@@ -608,7 +631,10 @@ void OrderedOpLogWriter::Start() {
                                                  .last_seq = batch.last_seq};
                         waiters = impl_->TakeCoveredWaiters();
                         impl_->last_error = ErrorCode::OK;
-                        impl_->accepting = !impl_->stop_requested;
+                        // 后端恢复可用时还要检查关闭状态。已取消等待的 writer 不能因为一次重连
+                        // 成功就重新接收业务请求。
+                        impl_->accepting = !impl_->stop_requested &&
+                                           !impl_->durability_waits_cancelled;
                         impl_->retry_delay_ms = 0;
                         impl_->stuck_range.reset();
                         for (size_t i = 0; i < entries.size(); ++i) {

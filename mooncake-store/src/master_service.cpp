@@ -92,28 +92,32 @@ uint64_t SaturatingMultiply(uint64_t lhs, uint64_t rhs) {
     return lhs * rhs;
 }
 
-// Decides whether PutStart may proceed with the replicas that were
-// actually allocated. Three deliberately different policies apply:
+// 判断 PutStart 能否接受实际分到的副本。
+// 按请求的介质组合执行不同的分配规则：
 //
-//  - Memory-only (nof_replica_num == 0): best-effort. Fewer than
-//    config.replica_num replicas (but at least one) still succeed, even
-//    though DetermineReplicaWriteMode() classifies such configs as
-//    RELIABLE_MULTI_REPLICA. The shortfall is surfaced via a WARNING log
-//    (action=put_start_partial_allocation) and the
-//    master_put_start_partial_allocations_total metric.
-//  - FLEXIBLE_DUAL_REPLICA (1 memory + 1 NoF): allocating either side
-//    alone is sufficient.
-//  - Any other config with nof_replica_num > 0: strict. Both replica
-//    types must match the requested counts exactly, otherwise PutStart
-//    fails with NO_AVAILABLE_HANDLE.
+// 纯内存写采用尽力分配。
+// 实际至少分到一份即可成功，即使少于 config.replica_num，
+// 也保留 DetermineReplicaWriteMode() 得到的 RELIABLE_MULTI_REPLICA 模式。
+// 数量不足时写警告日志，
+// 日志动作名为 put_start_partial_allocation，
+// 并累加 master_put_start_partial_allocations_total。
+// 灵活双副本模式请求一份内存和一份 NoF，
+// 分配到任意一类即可。
+// 涉及对象存储或其他包含 NoF 的配置采用严格计数。
+// 内存和 NoF 都要匹配所请求的数量，也允许显式请求零份。
+// 实际分配满足要求后再授权对象上传，纯对象写无需内存份。
+// 数量不满足时返回 NO_AVAILABLE_HANDLE。
 //
-// The "reliable" guarantee of RELIABLE_MULTI_REPLICA is enforced at the
-// transfer stage (all allocated replicas must complete or the put is
-// revoked), not at the allocation stage for memory-only configs.
+// RELIABLE_MULTI_REPLICA 的可靠性在传输时保证：
+// 实际分到的副本必须全部完成，否则撤销写入。
+// 纯内存场景的预分配仍采用尽力策略。
 bool HasExpectedReplicaAllocation(const ReplicateConfig& config,
+                                  // 纯内存写仍允许尽力分配；对象混合写要等内存、NoF 数量满足请求，
+                                  // 才开始保留对象上传授权。对象专用写允许两者都是零。
                                   size_t allocated_memory_replicas,
                                   size_t allocated_nof_replicas) {
-    if (config.nof_replica_num == 0 && config.dfs_replica_num == 0) {
+    if (config.os_replica_num == 0 && config.nof_replica_num == 0 &&
+        config.dfs_replica_num == 0) {
         return allocated_memory_replicas > 0;
     }
     if (DetermineReplicaWriteMode(config) ==
@@ -737,6 +741,10 @@ MasterService::MasterService(const MasterServiceConfig& config)
         }
     }
 
+    // 初始化对象登记早于开放客户端生命周期回调，保证后续处理事件时
+    // 能访问正确的对象目标及有序日志。
+    InitObjectStorage(config);
+
     CHECK(client_sessions_.AddListener([this](const ClientSessionEvent& event) {
         OnClientSessionChanged(event);
     }));
@@ -1053,6 +1061,12 @@ void MasterService::StopBatchOpLogPruningWorker() {
         }
     }
     if (worker) worker->Stop();
+}
+
+// 停止阶段先释放持久化等待者，RPC 退出后再停止 writer。
+// 这样正在等慢日志的业务线程不会阻止服务回收。
+void MasterService::CancelBatchOpLogDurabilityWaits() {
+    if (ordered_oplog_writer_) ordered_oplog_writer_->CancelDurabilityWaits();
 }
 
 void MasterService::StopBatchOpLogWriter() {
@@ -2489,6 +2503,8 @@ tl::expected<void, ErrorCode> MasterService::ClearStaleHandles(
                 continue;
             }
             auto& metadata = accessor.Get();
+            // 已有对象提交在路上时不清理它占用的句柄，交由持久化回调决定最终结果。
+            if (accessor.GetState().object_storage_commit_pending) continue;
             const auto cleanup_plan =
                 BuildStaleHandleCleanupPlan(metadata, is_stale);
             if (!cleanup_plan.removed_ids.empty()) {
@@ -3231,12 +3247,20 @@ struct MasterService::LegacyRestoreContext {
         pending_ranges;
     std::unordered_map<size_t, std::unordered_set<size_t>> discarded_replicas;
     std::vector<PreparedObject> prepared;
+    std::vector<const StandbyObjectEntry*> rejected_object_entries;
 };
 
 void MasterService::NoteLegacyStandbyRejection(LegacyRestoreContext& ctx,
                                                const StandbyObjectEntry& entry,
                                                const char* reason) {
     ++ctx.rejected_count;
+    for (const auto& replica : entry.metadata.replicas) {
+        if (replica.is_object_storage_replica() &&
+            replica.status == ReplicaStatus::COMPLETE) {
+            ctx.rejected_object_entries.push_back(&entry);
+            break;
+        }
+    }
     LOG(WARNING) << "RestoreFromStandbySnapshot: skipping object, key="
                  << entry.key << ", reason=" << reason;
     MasterMetricManager::instance().inc_standby_restore_rejected_objects(
@@ -3477,6 +3501,18 @@ tl::expected<void, ErrorCode> MasterService::ConstructLegacyStandbyReplicas(
                     local_disk_desc.object_size,
                     local_disk_desc.transport_endpoint, desc.status,
                     ctx.owners.FindOrCreate(local_disk_desc.client_id)));
+            // 恢复对象副本时依据描述符找回同一个目标和登记。无效的对象目标
+            // 不能像普通可忽略的内存缺页那样被当作健康对象发布。
+            } else if (desc.is_object_storage_replica()) {
+                const auto& object = desc.get_object_storage_descriptor();
+                if (!object_uploads_ ||
+                    object.object_size != standby_meta.size ||
+                    object.namespace_id !=
+                        object_storage_config_.NamespaceId() ||
+                    desc.status != ReplicaStatus::COMPLETE) {
+                    return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+                }
+                replicas.push_back(Replica(desc.id, object, desc.status));
             } else if (desc.is_dfs_replica()) {
                 const auto& dfs_desc = desc.get_dfs_descriptor();
                 if (!use_kvcs_ || dfs_desc.object_size != standby_meta.size) {
@@ -3560,6 +3596,10 @@ tl::expected<void, ErrorCode> MasterService::PublishRestoredObjects(
         auto& metadata = accessor.Get();
         metadata.MutablePart(0).SetChecksum(standby_meta.object_checksum);
         metadata.session_id = standby_meta.session_id.value_or("");
+        // 恢复已经保存的写入 token，使重复 End 和迟到 Revoke 在接任后仍可验证。
+        if (standby_meta.object_storage_write_attempt.has_value())
+            metadata.object_storage_write_attempt =
+                standby_meta.object_storage_write_attempt.value();
         const uint8_t live_media = KvMediaMasksForMetadata(metadata).live;
         accessor.GetState().announced_kv_media = live_media;
         accessor.GetState().live_kv_media = live_media;
@@ -3599,10 +3639,11 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbySnapshot(
     const std::vector<StandbyObjectEntry>& objects,
     uint64_t initial_oplog_sequence_id,
     const std::vector<StandbySegmentInfo>& segments,
-    const WeightMetadataSnapshot& weight_metadata) {
+    const WeightMetadataSnapshot& weight_metadata,
+    const ObjectReplicaSnapshot& object_storage) {
     return RestoreFromStandbyState(&objects, nullptr, initial_oplog_sequence_id,
                                    segments, objects.size(), std::nullopt,
-                                   &weight_metadata);
+                                   &weight_metadata, &object_storage);
 }
 
 tl::expected<void, ErrorCode> MasterService::RestoreFromBatchOpLogPromotion(
@@ -3623,9 +3664,10 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromBatchOpLogPromotion(
         ((applied_cursor.batch_id == 0) != (applied_cursor.last_seq == 0))) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
-    return RestoreFromStandbyState(nullptr, &metadata_store,
-                                   applied_cursor.last_seq, segments,
-                                   chunk_object_count, max_replica_id, nullptr);
+    // 新交接路径直接使用已经回放的元数据存储，减少独立对象索引的重建工作。
+    return RestoreFromStandbyState(
+        nullptr, &metadata_store, applied_cursor.last_seq, segments,
+        chunk_object_count, max_replica_id, nullptr, nullptr);
 }
 
 // Restore lifecycle (RFC #4700, slice 1). Defined next to the restore
@@ -3657,7 +3699,8 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyState(
     uint64_t initial_oplog_sequence_id,
     const std::vector<StandbySegmentInfo>& segments, size_t chunk_object_count,
     std::optional<ReplicaID> expected_max_replica_id,
-    const WeightMetadataSnapshot* legacy_weight_metadata) {
+    const WeightMetadataSnapshot* legacy_weight_metadata,
+    const ObjectReplicaSnapshot* legacy_object_storage) {
     // Lifecycle bookkeeping around the restore (RFC #4700, slice 1). The
     // restore itself keeps its existing retry semantics: a replacement
     // restore from Ready or Failed is still allowed and is exercised by
@@ -3697,7 +3740,8 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyState(
 
     auto result = RestoreFromStandbyStateCore(
         legacy_objects, metadata_store, initial_oplog_sequence_id, segments,
-        chunk_object_count, expected_max_replica_id, legacy_weight_metadata);
+        chunk_object_count, expected_max_replica_id, legacy_weight_metadata,
+        legacy_object_storage);
 
     lifecycle_state_.store(result.has_value() ? RestoreLifecycleState::kReady
                                               : RestoreLifecycleState::kFailed,
@@ -3761,7 +3805,8 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyStateCore(
     uint64_t initial_oplog_sequence_id,
     const std::vector<StandbySegmentInfo>& segments, size_t chunk_object_count,
     std::optional<ReplicaID> expected_max_replica_id,
-    const WeightMetadataSnapshot* legacy_weight_metadata) {
+    const WeightMetadataSnapshot* legacy_weight_metadata,
+    const ObjectReplicaSnapshot* legacy_object_storage) {
     if (enable_dfs_ && !use_kvcs_) {
         LOG(ERROR) << "RestoreFromStandbySnapshot: DFS allocator state "
                       "restoration is not supported";
@@ -3793,6 +3838,13 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyStateCore(
             return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
         }
     } else {
+        // 恢复时也检查对象登记中的副本 ID。即使旧记录当前不可读，
+        // 新进程也要避免把其 ID 当成从未分配过。
+        for (const auto& record : legacy_object_storage->records) {
+            if (record.replica_id == std::numeric_limits<ReplicaID>::max())
+                return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+            max_live_id = std::max(max_live_id, record.replica_id);
+        }
         for (const auto& entry : *legacy_objects) {
             auto [tenant_id, user_key] = resolve_standby_object(entry);
             std::unordered_set<ReplicaID> object_replica_ids;
@@ -3894,6 +3946,18 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyStateCore(
     // The publications this call installed, so a failed restore can roll its
     // own state back before reporting the error.
     std::vector<std::pair<TenantId, route::ObjectRef>> installed;
+
+    // 后续恢复失败时按已安装清单回滚。例如前一批对象已建好、下一批验证失败，
+    // 不能留下部分可见的 key。
+    const auto remove_installed = [&]() {
+        for (const auto& [tenant, ref] : installed) {
+            MetadataAccessorRW accessor(this, tenant, ref);
+            if (accessor.IsPublished()) {
+                accessor.GetState().announced_kv_media = 0;
+                accessor.Erase();
+            }
+        }
+    };
 
     const auto restore_chunk =
         [&](const std::vector<StandbyObjectEntry>& objects)
@@ -4048,6 +4112,18 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyStateCore(
                         local_disk_desc.object_size,
                         local_disk_desc.transport_endpoint, desc.status,
                         restore.FindOrCreate(local_disk_desc.client_id)));
+                // 接任恢复的对象描述符需匹配当前目标，否则拒绝安装。
+                // 否则客户端下载到的 namespace_id 可能指向与 Master 不同的桶。
+                } else if (desc.is_object_storage_replica()) {
+                    const auto& object = desc.get_object_storage_descriptor();
+                    if (!object_uploads_ ||
+                        object.object_size != standby_meta.size ||
+                        object.namespace_id !=
+                            object_storage_config_.NamespaceId() ||
+                        desc.status != ReplicaStatus::COMPLETE) {
+                        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+                    }
+                    replicas.push_back(Replica(desc.id, object, desc.status));
                 } else if (desc.is_dfs_replica()) {
                     const auto& dfs_desc = desc.get_dfs_descriptor();
                     if (!use_kvcs_ ||
@@ -4105,7 +4181,39 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyStateCore(
         }
         auto installed = InstallLegacyStandbyObjects(legacy_ctx);
         if (!installed) {
+            remove_installed();
             return tl::make_unexpected(installed.error());
+        }
+        // 容错恢复跳过逻辑条目时，仍要保留其中的物理对象引用，
+        // 等持久化修复写明该引用如何处理，才能让 GC 接手。
+        // 容错恢复可能跳过重复或关联资源失效的条目。
+        // 对于被跳过但仍有效的对象描述符，必须先证明凭其他记录仍可找到，
+        // 才能把真正未引用的上传当成孤儿并退役。
+        for (const auto* entry : legacy_ctx.rejected_object_entries) {
+            const auto [tenant, key] = ResolveStandbyObject(*entry);
+            bool reachable = tenant.IsValid();
+            if (reachable) {
+                MetadataAccessorRO current(this, {tenant, key});
+                for (const auto& desc : entry->metadata.replicas) {
+                    if (!desc.is_object_storage_replica() ||
+                        desc.status != ReplicaStatus::COMPLETE)
+                        continue;
+                    if (!current.IsPublished() ||
+                        !current.Get().HasReplica([&](const Replica& r) {
+                            return r.id() == desc.id && r.is_completed() &&
+                                   r.is_object_storage_replica() &&
+                                   r.get_object_storage_descriptor()
+                                           .object_key ==
+                                       desc.get_object_storage_descriptor()
+                                           .object_key;
+                        }))
+                        reachable = false;
+                }
+            }
+            if (!reachable) {
+                remove_installed();
+                return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+            }
         }
         restored_object_count += *installed;
     } else {
@@ -4117,6 +4225,7 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyStateCore(
         for (;;) {
             if (!metadata_store->CopyNextSnapshotChunk(chunk_object_count,
                                                        cursor, objects)) {
+                remove_installed();
                 return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
             }
             if (objects.empty()) {
@@ -4124,6 +4233,7 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyStateCore(
             }
             auto restored = restore_chunk(objects);
             if (!restored) {
+                remove_installed();
                 return restored;
             }
         }
@@ -4142,13 +4252,9 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyStateCore(
     // swapped in once the restore can no longer fail, so rollback never has to
     // undo a published metric delta.
     const auto rollback_restored_state = [&]() {
-        for (const auto& [tenant, ref] : installed) {
-            MetadataAccessorRW accessor(this, tenant, ref);
-            if (accessor.IsPublished()) {
-                accessor.GetState().announced_kv_media = 0;
-                accessor.Erase();
-            }
-        }
+        remove_installed();
+        // 恢复回滚时把原有的内存段、统计和保活对象换回，
+        // 不会误把尚未成功接任的资源当作已发布状态。
         standby_accounted_memory_bytes_ = prev_standby_accounted_memory_bytes;
         standby_memory_segments_ = prev_standby_memory_segments;
         standby_allocator_keepalive_ = prev_standby_allocator_keepalive;
@@ -4172,15 +4278,6 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyStateCore(
     }
 
     NotifyPolicyRestored();
-
-    auto restored_weight_metadata =
-        weight_manager_.RestoreSnapshot(weight_metadata);
-    if (!restored_weight_metadata) {
-        // Same fail-closed contract as the repair paths below: leave nothing
-        // behind; uncommitted owner sessions in `restore` drop on return.
-        rollback_restored_state();
-        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
-    }
 
     // Durable repair for conflict-derived discards: a later promotion must
     // not replay what this one dropped. The whole repair set goes out as one
@@ -4281,6 +4378,25 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyStateCore(
                   << total;
     }
 
+    // 物理对象记录与逻辑副本都恢复后再向外服务。任何无法校验的对象目标、
+    // 身份或读保护都走失败回滚。
+    auto object_result = RestoreObjectStorageLocked(
+        metadata_store, legacy_object_storage,
+        metadata_store ? chunk_object_count
+                       : std::max<size_t>(1, oplog_batch_max_entries_));
+    if (!object_result) {
+        rollback_restored_state();
+        return object_result;
+    }
+    auto restored_weight_metadata =
+        weight_manager_.RestoreSnapshot(weight_metadata);
+    if (!restored_weight_metadata) {
+        // 对象修复失败时沿用下面故障即关闭的规则，撤回已安装的状态。
+        // restore 中尚未提交的所有者会话在返回时自动释放。
+        rollback_restored_state();
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
+
     // Publish the accounting swap only after nothing can fail anymore: the
     // fail-closed paths above must stay a no-op for the exported gauges, and
     // the client/snapshot mutexes held here mean no concurrent reader can see
@@ -4366,6 +4482,9 @@ auto MasterService::BatchReplicaClear(
     -> tl::expected<std::vector<std::string>, ErrorCode> {
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
     std::vector<std::string> cleared_keys;
+    // 按键批量清理时先累积需要等本地回调的对象移除。普通路径与对象路径
+    // 可以在同一个批次执行，最后统一在业务锁外等待。
+    std::vector<std::shared_future<ErrorCode>> completions;
     cleared_keys.reserve(object_keys.size());
     const bool clear_all_segments = segment_name.empty();
     const TenantId requested_tenant(tenant_id);
@@ -4431,15 +4550,10 @@ auto MasterService::BatchReplicaClear(
                             removed_ids.push_back(replica.id());
                             replica.mark_removed();
                         });
-                    auto persist_result =
-                        AppendReservedOpLogWithDurableFinalize(
-                            std::move(reservation.value()), OpType::REMOVE,
-                            normalized_tenant.value(), key, {},
-                            [this, removed_ids = std::move(removed_ids)](
-                                const OpLogEntry& durable_entry) {
-                                FinalizeRemovedReplicasAfterDurable(
-                                    durable_entry, removed_ids);
-                            });
+                    auto persist_result = AppendReplicaRemovalWithCompletion(
+                        std::move(reservation.value()), OpType::REMOVE,
+                        normalized_tenant.value(), key, {},
+                        std::move(removed_ids), completions);
                     if (!persist_result) {
                         continue;
                     }
@@ -4505,25 +4619,17 @@ auto MasterService::BatchReplicaClear(
 
                     tl::expected<OpLogEntry, ErrorCode> persist_result;
                     if (remaining.empty()) {
-                        persist_result = AppendReservedOpLogWithDurableFinalize(
+                        persist_result = AppendReplicaRemovalWithCompletion(
                             std::move(reservation.value()), OpType::REMOVE,
                             normalized_tenant.value(), key, {},
-                            [this, removed_ids = std::move(removed_ids)](
-                                const OpLogEntry& durable_entry) {
-                                FinalizeRemovedReplicasAfterDurable(
-                                    durable_entry, removed_ids);
-                            });
+                            std::move(removed_ids), completions);
                     } else {
-                        persist_result = AppendReservedOpLogWithDurableFinalize(
+                        persist_result = AppendReplicaRemovalWithCompletion(
                             std::move(reservation.value()), OpType::PUT_END,
                             normalized_tenant.value(), key,
                             SerializeMetadataForOpLogFromReplicaDescriptors(
                                 metadata, remaining),
-                            [this, removed_ids = std::move(removed_ids)](
-                                const OpLogEntry& durable_entry) {
-                                FinalizeRemovedReplicasAfterDurable(
-                                    durable_entry, removed_ids);
-                            });
+                            std::move(removed_ids), completions);
                     }
                     if (!persist_result) {
                         continue;
@@ -4553,6 +4659,10 @@ auto MasterService::BatchReplicaClear(
         }
     }
 
+    shared_lock.unlock();
+    // 锁外等待本地清理，回调可以重新拿键锁完成摘除，避免互相等待。
+    auto completed = WaitReplicaRemovals(completions);
+    if (!completed) return tl::make_unexpected(completed.error());
     return cleared_keys;
 }
 
@@ -5088,6 +5198,13 @@ auto MasterService::InsertMetadata(
     const TenantId& tenant_id = accessor.GetTenantId();
     const auto deadline_to_index = committed_soft_pin_timeout;
 
+    // 先确认需要的其他副本并取得这次对象授权；例如只写对象时，
+    // 无需先分到一份内存才能构造逻辑元数据。
+    if (config.os_replica_num) {
+        auto authorized = AuthorizeObjectStorage(client_id, tenant_id, key,
+                                                 value_length, replicas);
+        if (!authorized) return tl::make_unexpected(authorized.error());
+    }
     std::vector<Replica::Descriptor> replica_list;
     std::unordered_set<ReplicaID> eligible_replica_ids;
     replica_list.reserve(replicas.size());
@@ -5133,7 +5250,29 @@ auto MasterService::InsertMetadata(
                                         *deadline_to_index);
     }
     accessor.GetState().is_processing = true;
-
+    // 即便本次是内存写，也可能是在替换具有对象历史的键。
+    // 此时保留确切尝试身份，留给后续 End 或 Revoke 核对。
+    if (object_uploads_) {
+        auto previous =
+            object_uploads_->FirstObjectUploadForKey(tenant_id.value(), key);
+        if (config.os_replica_num || previous) {
+            auto object =
+                std::find_if(replica_list.begin(), replica_list.end(),
+                             [](const auto& replica) {
+                                 return replica.is_object_storage_replica();
+                             });
+            const ObjectWriteAttempt attempt =
+                object != replica_list.end()
+                    ? ObjectWriteAttempt{object->id,
+                                         object->get_object_storage_descriptor()
+                                             .object_key}
+                    : ObjectWriteAttempt{replica_list.front().id,
+                                         UuidToString(generate_uuid())};
+            accessor.Get().object_storage_write_attempt = attempt;
+            for (auto& descriptor : replica_list)
+                descriptor.object_write_attempt = attempt;
+        }
+    }
     return replica_list;
 }
 
@@ -5173,13 +5312,22 @@ auto MasterService::PrepareWriteStart(
     uint64_t slice_length, const ReplicateConfig& config,
     std::string_view action) -> tl::expected<WriteStartPlan, ErrorCode> {
     if ((config.replica_num == 0 && config.nof_replica_num == 0 &&
-         config.dfs_replica_num == 0) ||
+         config.dfs_replica_num == 0 && config.os_replica_num == 0) ||
         key.empty() || slice_length == 0) {
         LOG(ERROR) << "key=" << key << ", replica_num=" << config.replica_num
                    << ", nof_replica_num=" << config.nof_replica_num
                    << ", dfs_replica_num=" << config.dfs_replica_num
+                   << ", os_replica_num=" << config.os_replica_num
                    << ", slice_length=" << slice_length
                    << ", key_size=" << key.size() << ", error=invalid_params";
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    // os_replica_num 大于 1、Master 未启用对象副本、同时请求 DFS，都会拒绝。
+    // 对象写入还检查 object_storage_max_object_bytes，例如默认最多 256 MiB。
+    if (config.os_replica_num > 1 ||
+        (config.os_replica_num &&
+         (!object_uploads_ || config.dfs_replica_num ||
+          slice_length > object_storage_config_.max_object_bytes))) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
     if (config.dfs_replica_num > 1) {
@@ -5233,8 +5381,13 @@ auto MasterService::PrepareWriteStart(
                              : config.host_id;
     }
 
-    if ((memory_allocator_type_ == BufferAllocatorType::CACHELIB) &&
-        (slice_length > kMaxSliceSize)) {
+    // 对象专用写无需绑定一个可用的内存段，但仍须满足对象服务和写入大小限制。
+    const bool object_only = config.os_replica_num > 0 &&
+                             config.replica_num == 0 &&
+                             config.nof_replica_num == 0;
+    if (!object_only &&
+        memory_allocator_type_ == BufferAllocatorType::CACHELIB &&
+        slice_length > kMaxSliceSize) {
         LOG(ERROR) << "key=" << key << ", slice_length=" << slice_length
                    << ", max_size=" << kMaxSliceSize
                    << ", error=invalid_slice_size";
@@ -5268,11 +5421,23 @@ auto MasterService::PrepareWriteStart(
 }
 
 auto MasterService::CleanupStaleBeforeWrite(const char* why,
-                                            MetadataAccessorRW& accessor)
+                                            MetadataAccessorRW& accessor,
+                                            const ReplicateConfig& config)
     -> tl::expected<void, ErrorCode> {
+    if (accessor.IsPublished() &&
+        accessor.GetState().object_storage_commit_pending)
+        return tl::make_unexpected(ErrorCode::OBJECT_REPLICA_BUSY);
+
     if (!accessor.IsPublished()) {
         return {};
     }
+    // 正在删除的记录不能作为现存值使用。
+    // 因为客户端收到 ALREADY_EXISTS 时会直接认为 Put 成功，不会传数据。
+    if (accessor.Get().CountReplicas() != 0 &&
+        accessor.Get().AllReplicas([](const Replica& replica) {
+            return replica.status() == ReplicaStatus::REMOVED;
+        }))
+        return tl::make_unexpected(ErrorCode::OBJECT_REPLICA_BUSY);
     const std::string& key = accessor.GetKey();
     const TenantId& tenant_id = accessor.GetTenantId();
     auto& metadata = accessor.Get();
@@ -5286,7 +5451,11 @@ auto MasterService::CleanupStaleBeforeWrite(const char* why,
         return tl::make_unexpected(persist_result.error());
     }
     if (enable_oplog_) {
-        return tl::make_unexpected(ErrorCode::OBJECT_ALREADY_EXISTS);
+        // 对象感知客户端收到 ALREADY_EXISTS 会按写成功处理。
+        // 因此先等排队的清理持久化，再尝试新写入。
+        return tl::make_unexpected(config.os_replica_num
+                                       ? ErrorCode::REPLICA_IS_NOT_READY
+                                       : ErrorCode::OBJECT_ALREADY_EXISTS);
     }
     if (CleanupStaleHandles(key, tenant_id, accessor.Get(),
                             accessor.GetState())) {
@@ -5298,14 +5467,32 @@ auto MasterService::CleanupStaleBeforeWrite(const char* why,
 }
 
 template <typename Admit>
-auto MasterService::AdmitWithDfsRecovery(const ReplicateConfig& config,
-                                         const Admit& admit)
+// 过期旧尝试的撤销一旦进入日志，新尝试在锁外等待。完成后再取键锁
+// 检查当前值，避免用等待期间过时的状态直接覆盖后来的写入。
+auto MasterService::AdmitWithDfsRecovery(
+    const ReplicateConfig& config, const Admit& admit,
+    const std::shared_future<ErrorCode>& revocation,
+    std::optional<std::unique_lock<std::mutex>>& group_lock,
+    const std::string& group_id)
     -> tl::expected<std::vector<Replica::Descriptor>, ErrorCode> {
     // Set by AllocateReplicas only when DFS allocation itself failed with
     // capacity exhaustion; gates the forced bucket eviction retry below so
     // memory/NoF exhaustion cannot delete unrelated DFS data.
     bool dfs_allocation_failed = false;
     auto result = admit(&dfs_allocation_failed);
+    if (revocation.valid()) {
+        // 持久化撤销回调在键锁下摘除旧尝试。
+        if (group_lock) group_lock->unlock();
+        auto error = revocation.get();
+        if (error != ErrorCode::OK) return tl::make_unexpected(error);
+        if (group_lock) {
+            group_lock->lock();
+            if (!weight_manager_.AllowsGroupMemberMutation(group_id))
+                return tl::make_unexpected(
+                    ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+        }
+        result = admit(&dfs_allocation_failed);
+    }
     // Eviction locks keys one by one, so recover only after admit releases
     // the key. Serialize recovery and re-admit before deciding whether this
     // request still needs to evict one bucket.
@@ -5323,10 +5510,10 @@ auto MasterService::AdmitWithDfsRecovery(const ReplicateConfig& config,
     return result;
 }
 
-auto MasterService::PutStart(const UUID& client_id, const std::string& key,
-                             const TenantId& tenant_id,
-                             const uint64_t slice_length,
-                             const ReplicateConfig& config)
+auto MasterService::PutStartImpl(const UUID& client_id, const std::string& key,
+                                 const TenantId& tenant_id,
+                                 const uint64_t slice_length,
+                                 const ReplicateConfig& config)
     -> tl::expected<std::vector<Replica::Descriptor>, ErrorCode> {
     const auto object_id = MakeObjectIdentityForRequest(key, tenant_id);
     auto plan = PrepareWriteStart(client_id, key, object_id.tenant_id,
@@ -5345,6 +5532,7 @@ auto MasterService::PutStart(const UUID& client_id, const std::string& key,
         }
     }
 
+    std::shared_future<ErrorCode> revocation;
     auto admit = [&](bool* dfs_allocation_failed)
         -> tl::expected<std::vector<Replica::Descriptor>, ErrorCode> {
         auto now = std::chrono::system_clock::now();
@@ -5353,16 +5541,28 @@ auto MasterService::PutStart(const UUID& client_id, const std::string& key,
         // create, so no other writer of the key lands in between.
         MetadataAccessorRW accessor(this, object_id,
                                     MetadataAccessorRW::CreateKey{});
+        if (revocation.valid() && accessor.IsPublished())
+            return tl::make_unexpected(ErrorCode::OBJECT_REPLICA_BUSY);
         if (auto admitted = accessor.Grow(0); !admitted) {
             return tl::make_unexpected(admitted.error());
         }
-        if (auto cleaned =
-                CleanupStaleBeforeWrite("PutStart(stale cleanup)", accessor);
+        if (auto cleaned = CleanupStaleBeforeWrite("PutStart(stale cleanup)",
+                                                   accessor, config);
             !cleaned) {
             return tl::make_unexpected(cleaned.error());
         }
         if (accessor.IsPublished()) {
             auto& metadata = accessor.Get();
+            if (config.os_replica_num &&
+                !metadata.HasReplica([](const Replica& replica) {
+                    return replica.is_object_storage_replica() &&
+                           replica.is_completed();
+                }) &&
+                (metadata.HasReplica(&Replica::fn_is_completed) ||
+                 metadata.put_start_time + put_start_discard_timeout_sec_ >=
+                     now)) {
+                return tl::make_unexpected(ErrorCode::REPLICA_IS_NOT_READY);
+            }
             if (metadata.HasReplica(&Replica::fn_is_completed) ||
                 metadata.put_start_time + put_start_discard_timeout_sec_ >=
                     now) {
@@ -5373,6 +5573,16 @@ auto MasterService::PutStart(const UUID& client_id, const std::string& key,
                         std::chrono::milliseconds(default_kv_lease_ttl_));
                 }
                 return tl::make_unexpected(ErrorCode::OBJECT_ALREADY_EXISTS);
+            }
+            // 处理中的对象尝试要按 identity 持久化撤销。普通内存路径不应绕过
+            // 这个步骤释放或重用同一逻辑键。
+            if (metadata.object_storage_write_attempt) {
+                auto pending = BeginObjectWriteRevocation(
+                    accessor,
+                    metadata.put_start_time + put_start_release_timeout_sec_);
+                if (!pending) return tl::make_unexpected(pending.error());
+                revocation = pending->share();
+                return tl::make_unexpected(ErrorCode::OBJECT_REPLICA_BUSY);
             }
             if (enable_oplog_ && ordered_oplog_writer_) {
                 auto err = PersistRemoveForHA("PutStart(stale cleanup REMOVE)",
@@ -5401,39 +5611,52 @@ auto MasterService::PutStart(const UUID& client_id, const std::string& key,
 
     // Tenant over-quota remains a background-eviction concern. Bucket-count
     // exhaustion is different: see AdmitWithDfsRecovery.
-    auto result = AdmitWithDfsRecovery(config, admit);
+    auto result = AdmitWithDfsRecovery(
+        config, admit, revocation, weight_group_operation_lock, plan->group_id);
     if (result && weight_group_operation_lock) {
         weight_manager_.RecordImportWrite(object_id.tenant_id, plan->group_id);
     }
     return result;
 }
 
-auto MasterService::PutEnd(const UUID& client_id, const ObjectMeta& object_meta,
-                           const TenantId& tenant_id, ReplicaType replica_type)
+auto MasterService::PutEndImpl(
+    const UUID& client_id, const ObjectMeta& object_meta,
+    const TenantId& tenant_id, ReplicaType replica_type,
+    const std::unordered_set<ReplicaID>* committed_ids,
+    WeightStoreManager::ImportWriteGuard* admission)
     -> tl::expected<void, ErrorCode> {
     const auto& key = object_meta.key;
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
     const auto object_id = MakeObjectIdentityForRequest(key, tenant_id);
     MetadataAccessorRW accessor(this, object_id);
-    if (!accessor.Exists()) {
+    if (committed_ids ? !accessor.IsPublished() : !accessor.Exists()) {
         LOG(ERROR) << "key=" << key << ", error=object_not_found";
         return tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
     }
 
     auto& metadata = accessor.Get();
+    const auto& attempt = metadata.object_storage_write_attempt;
+    if (attempt.has_value() != object_meta.object_storage_target.has_value() ||
+        (attempt && *attempt != *object_meta.object_storage_target))
+        return tl::make_unexpected(ErrorCode::INVALID_WRITE);
     if (client_id != metadata.client_id) {
         LOG(ERROR) << "Illegal client " << client_id << " to PutEnd key " << key
                    << ", was PutStart-ed by " << metadata.client_id;
         return tl::make_unexpected(ErrorCode::ILLEGAL_CLIENT);
     }
 
-    auto is_target_replica = [replica_type](const Replica& replica) {
+    auto is_target_replica = [replica_type,
+                              committed_ids](const Replica& replica) {
+        if (committed_ids) {
+            return committed_ids->contains(replica.id());
+        }
         if (replica_type == ReplicaType::ALL) {
             return (replica.is_memory_replica() &&
                     !replica.has_invalid_mem_handle()) ||
                    (replica.is_nof_replica() &&
                     !replica.has_invalid_nof_handle()) ||
-                   replica.is_dfs_replica();
+                   replica.is_dfs_replica() ||
+                   replica.is_object_storage_replica();
         }
         if (replica_type == ReplicaType::MEMORY) {
             return replica.is_memory_replica() &&
@@ -5472,10 +5695,15 @@ auto MasterService::PutEnd(const UUID& client_id, const ObjectMeta& object_meta,
 
     // Do not take the group lock while holding the object shard. The guard
     // arbitrates timeout admission without holding a lock across durability.
-    auto import_write = weight_manager_.TrackImportWrite(object_id.tenant_id,
-                                                         metadata.group_id);
-    if (!import_write) {
-        return tl::make_unexpected(import_write.error());
+    // 对象 End 的导入额度可在日志追加前已预留；普通 End 则仍在这里领取。
+    // 这样发布时不会重复执行一个可能失败的准入步骤。
+    std::optional<WeightStoreManager::ImportWriteGuard> local_admission;
+    if (!admission) {
+        auto tracked = weight_manager_.TrackImportWrite(object_id.tenant_id,
+                                                        metadata.group_id);
+        if (!tracked) return tl::make_unexpected(tracked.error());
+        local_admission.emplace(std::move(*tracked));
+        admission = &*local_admission;
     }
 
     if (bucket_allocator_ != nullptr && (replica_type == ReplicaType::ALL ||
@@ -5536,7 +5764,10 @@ auto MasterService::PutEnd(const UUID& client_id, const ObjectMeta& object_meta,
         metadata.MutablePart(0).SetChecksum(object_meta.object_checksum);
     }
 
-    if (replica_type != ReplicaType::DFS &&
+    // 对象份已由客户端直写。普通内存 offload 不再因这次 End
+    // 另外触发一份按内存对象处理的下沉。
+    if (!metadata.HasReplica(&Replica::fn_is_object_storage_replica) &&
+        replica_type != ReplicaType::DFS &&
         offload_config_.ShouldOffloadOnPutEnd() &&
         !metadata.HasReplica([](const Replica& replica) {
             return replica.is_dfs_replica() && replica.is_processing();
@@ -5548,7 +5779,8 @@ auto MasterService::PutEnd(const UUID& client_id, const ObjectMeta& object_meta,
         std::vector<UUID> mirror_clients;
         metadata.VisitReplicas(
             [](const Replica& replica) {
-                return replica.is_completed() && replica.is_memory_replica();
+                return replica.is_completed() && replica.is_memory_replica() &&
+                       !replica.has_invalid_mem_handle();
             },
             [this, &object_id, &source_id, &mirror_clients](Replica& replica) {
                 auto result =
@@ -5575,7 +5807,9 @@ auto MasterService::PutEnd(const UUID& client_id, const ObjectMeta& object_meta,
     // TODO: add inc_nof_cache_nums() (ranhaojia)
     metadata.GrantReadLease(std::chrono::milliseconds::zero());
 
-    if (enable_oplog_ && ordered_oplog_writer_) {
+    // 已有 committed_ids 表示当前调用来自对象持久化回调。KV 状态已经在
+    // 对象变更日志中落盘，不应再追加第二条普通 PUT_END。
+    if (!committed_ids && enable_oplog_ && ordered_oplog_writer_) {
         std::string payload = SerializeMetadataForOpLog(metadata);
         auto result = AppendOpLogVisibleBeforeDurable(
             OpType::PUT_END, object_id.tenant_id.value(), key, payload);
@@ -5584,8 +5818,17 @@ auto MasterService::PutEnd(const UUID& client_id, const ObjectMeta& object_meta,
                          << ", err=" << static_cast<int>(result.error());
         }
     }
+    // 发布结束才清除正在提交的标记。若期间段被卸载，随后按已持久化的副本
+    // 做失效处理，不会因此把对象提交当成尚未开始。
+    accessor.GetState().object_storage_commit_pending = false;
+    if (committed_ids && metadata.HasReplica([](const Replica& replica) {
+            return replica.has_invalid_mem_handle() ||
+                   replica.has_invalid_nof_handle();
+        })) {
+        replica_cleanup_worker_.Schedule();
+    }
     if (advanced_primary_write) {
-        import_write->Accept();
+        admission->Accept();
     }
     return {};
 }
@@ -5638,6 +5881,9 @@ auto MasterService::AddReplicaForRetainedClient(const UUID& client_id,
     MetadataAccessorRW accessor(this, object_id,
                                 MetadataAccessorRW::CreateKey{});
     if (!accessor.IsPublished()) {
+        if (object_uploads_ && object_uploads_->FirstObjectUploadForKey(
+                                   normalized_tenant.value(), key))
+            return false;
         accessor.Publish(
             client_id, std::chrono::system_clock::now(),
             replica.get_descriptor().get_local_disk_descriptor().object_size,
@@ -5645,6 +5891,9 @@ auto MasterService::AddReplicaForRetainedClient(const UUID& client_id,
             ObjectDataType::UNKNOWN, std::string{}, object_id.tenant_id, key);
     }
     auto& metadata = accessor.Get();
+    // 仅按 key 扫描的报告即使晚于新写提交到达，也可能描述旧值。
+    // 跳过其磁盘副本，让扫描继续处理其他条目。
+    if (metadata.object_storage_write_attempt) return false;
     if (replica.type() != ReplicaType::LOCAL_DISK) {
         LOG(ERROR) << "Invalid replica type: " << replica.type()
                    << ". Expected ReplicaType::LOCAL_DISK.";
@@ -5732,6 +5981,11 @@ auto MasterService::PutRevoke(const UUID& client_id, const std::string& key,
     }
 
     auto& metadata = accessor.Get();
+    // 通用的按介质撤销无法给出完整对象写入身份。
+    // 对象相关尝试使用专门的 RevokeObjectStorageWrite。
+    if (metadata.object_storage_write_attempt ||
+        metadata.HasReplica(&Replica::fn_is_object_storage_replica))
+        return tl::make_unexpected(ErrorCode::INVALID_WRITE);
     if (client_id != metadata.client_id) {
         LOG(ERROR) << "Illegal client " << client_id << " to PutRevoke key "
                    << key << ", was PutStart-ed by " << metadata.client_id;
@@ -5842,10 +6096,37 @@ std::vector<tl::expected<void, ErrorCode>> MasterService::BatchPutEnd(
     assert(tenant_id.IsValid());
     std::vector<tl::expected<void, ErrorCode>> results;
     results.reserve(object_metas.size());
-    for (const auto& object_meta : object_metas) {
-        results.emplace_back(
-            PutEnd(client_id, object_meta, tenant_id, replica_type));
+    // 对象批量 End 各条目可以分开等待，但同一个 key 的前一笔仍要先收尾。
+    // 把结果写回原输入下标，保持每条请求与返回值对应。
+    std::vector<std::pair<size_t, std::future<ErrorCode>>> pending;
+    std::unordered_set<std::string_view> pending_keys;
+    auto finish_pending = [&] {
+        for (auto& [index, completion] : pending) {
+            auto error = completion.get();
+            if (error != ErrorCode::OK)
+                results[index] = tl::make_unexpected(error);
+        }
+        pending.clear();
+        pending_keys.clear();
+    };
+    for (const auto& meta : object_metas) {
+        if (!pending.empty() && (pending_keys.contains(meta.key) ||
+                                 pending.size() >= oplog_batch_max_entries_))
+            finish_pending();
+        if (!meta.object_storage_target) {
+            results.emplace_back(
+                PutEnd(client_id, meta, tenant_id, replica_type));
+            continue;
+        }
+        std::future<ErrorCode> completion;
+        results.emplace_back(CommitObjectStorage(client_id, meta, tenant_id,
+                                                 replica_type, &completion));
+        if (completion.valid()) {
+            pending.emplace_back(results.size() - 1, std::move(completion));
+            pending_keys.insert(meta.key);
+        }
     }
+    finish_pending();
     return results;
 }
 
@@ -5877,10 +6158,13 @@ std::vector<tl::expected<void, ErrorCode>> MasterService::BatchPutRevoke(
 //
 // Note: during Case B the key is temporarily unreadable (all replicas are
 // PROCESSING).  Readers will get REPLICA_IS_NOT_READY until UpsertEnd.
-auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
-                                const TenantId& tenant_id,
-                                const uint64_t slice_length,
-                                const ReplicateConfig& config)
+// Upsert 同时处理当前读租约和旧对象状态。读者可能仍持有旧物理名，
+// 因此新值应取得自己独立的写入身份。
+auto MasterService::UpsertStartImpl(const UUID& client_id,
+                                    const std::string& key,
+                                    const TenantId& tenant_id,
+                                    const uint64_t slice_length,
+                                    const ReplicateConfig& config)
     -> tl::expected<std::vector<Replica::Descriptor>, ErrorCode> {
     const auto object_id = MakeObjectIdentityForRequest(key, tenant_id);
     auto placement = AllocationStrategy::ResolvePlacement(config);
@@ -5911,6 +6195,7 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
     std::string allocation_residency_affinity_id = residency_affinity_id;
     std::optional<std::chrono::system_clock::time_point>
         allocation_committed_soft_pin_timeout;
+    std::shared_future<ErrorCode> revocation;
     auto admit = [&](bool* dfs_allocation_failed)
         -> tl::expected<std::vector<Replica::Descriptor>, ErrorCode> {
         auto now = std::chrono::system_clock::now();
@@ -5925,6 +6210,10 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
             MetadataAccessorRW accessor(
                 this, object_id,
                 MetadataAccessorRW::CreateKey{.cleanup_invalid = false});
+            if (revocation.valid() && accessor.IsPublished()) {
+                // 等待撤销期间另一个写入者已经占用这个 key。
+                return tl::make_unexpected(ErrorCode::OBJECT_REPLICA_BUSY);
+            }
             if (auto admitted = accessor.Grow(0); !admitted) {
                 return tl::make_unexpected(admitted.error());
             }
@@ -5957,7 +6246,7 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
             }
             // --- Step 0: stale handle cleanup ---
             if (auto cleaned = CleanupStaleBeforeWrite(
-                    "UpsertStart(stale cleanup)", accessor);
+                    "UpsertStart(stale cleanup)", accessor, config);
                 !cleaned) {
                 return tl::make_unexpected(cleaned.error());
             }
@@ -5987,6 +6276,10 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
                 // buffers, so every completed Client-owned target must still
                 // be serving before any queue or metadata state is changed.
                 if (metadata.TotalLength() == slice_length &&
+                    // 能原地覆盖的普通副本和带对象历史的替换使用不同判定。
+                    // 对象引用不可变，复用旧存储会破坏已经签发的读租约和清理记录。
+                    !metadata.HasReplica(
+                        &Replica::fn_is_object_storage_replica) &&
                     metadata.HasReplica([](const Replica& replica) {
                         if (!replica.is_completed() ||
                             (!replica.is_memory_replica() &&
@@ -6045,6 +6338,28 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
                 // PutStart (which only preempts after a timeout), UpsertStart
                 // preempts immediately.
                 if (state.is_processing) {
+                    const bool erase_key =
+                        !metadata.HasReplica(&Replica::fn_is_completed);
+                    if (erase_key) {
+                        allocation_session_id = metadata.session_id;
+                        allocation_residency_affinity_id =
+                            metadata.residency_affinity_id;
+                        allocation_committed_soft_pin_timeout =
+                            metadata.GetCommittedSoftPinTimeout();
+                        if (allocation_committed_soft_pin_timeout &&
+                            *allocation_committed_soft_pin_timeout <= now) {
+                            allocation_committed_soft_pin_timeout.reset();
+                        }
+                        if (metadata.object_storage_write_attempt) {
+                            auto pending = BeginObjectWriteRevocation(
+                                accessor, now + put_start_release_timeout_sec_);
+                            if (!pending)
+                                return tl::make_unexpected(pending.error());
+                            revocation = pending->share();
+                            return tl::make_unexpected(
+                                ErrorCode::OBJECT_REPLICA_BUSY);
+                        }
+                    }
                     auto processing_replicas =
                         metadata.PopReplicas(&Replica::fn_is_processing);
                     metadata.ClearPendingSoftPinAction();
@@ -6060,16 +6375,7 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
 
                     // If no COMPLETE replicas survive the preemption, this key
                     // effectively does not exist — fall through to Case A.
-                    if (!metadata.HasReplica(&Replica::fn_is_completed)) {
-                        allocation_session_id = metadata.session_id;
-                        allocation_residency_affinity_id =
-                            metadata.residency_affinity_id;
-                        allocation_committed_soft_pin_timeout =
-                            metadata.GetCommittedSoftPinTimeout();
-                        if (allocation_committed_soft_pin_timeout &&
-                            *allocation_committed_soft_pin_timeout <= now) {
-                            allocation_committed_soft_pin_timeout.reset();
-                        }
+                    if (erase_key) {
                         accessor.Erase();
                     }
                 }
@@ -6142,23 +6448,49 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
                     }
                 }
 
+                // 已有对象份或本次请求对象份时保守地走新分配。恢复且尚待重挂的
+                // 内存地址也保留可达，避免抢在原有客户端之前释放。
+                const bool has_object_replica =
+                    metadata.HasReplica(&Replica::fn_is_object_storage_replica);
+                const bool requires_fresh_object_replicas =
+                    config.os_replica_num || has_object_replica ||
+                    (object_uploads_ &&
+                     object_uploads_->FirstObjectUploadForKey(
+                         object_id.tenant_id.value(), key));
+                // 重新挂载时需要从各逻辑键导入仍被引用的内存范围。
+                // 在原所有者回来之前先保留恢复后的地址。
+                if (requires_fresh_object_replicas &&
+                    metadata.HasReplica([this](const Replica& replica) {
+                        return (replica.is_memory_replica() ||
+                                replica.is_nof_replica()) &&
+                               IsAwaitingRemount(replica);
+                    }))
+                    return tl::make_unexpected(ErrorCode::REPLICA_IS_NOT_READY);
                 const bool has_read_lease = !metadata.IsLeaseExpired(now);
-                if (has_read_lease &&
-                    metadata.HasReplica([](const Replica& replica) {
-                        return !replica.is_memory_replica();
-                    })) {
-                    // File-backed reads can resolve storage by key, so they
-                    // cannot retain an old version across replacement.
-                    return tl::make_unexpected(ErrorCode::OBJECT_HAS_LEASE);
+                if (has_read_lease) {
+                    // 对象替换提交后，
+                    // HA 回放不能再按旧内存地址预留空间。
+                    if (enable_ha_ && requires_fresh_object_replicas &&
+                        metadata.HasReplica(&Replica::fn_is_memory_replica)) {
+                        return tl::make_unexpected(ErrorCode::OBJECT_HAS_LEASE);
+                    }
+                    if (metadata.HasReplica([](const Replica& replica) {
+                            return !replica.is_memory_replica() &&
+                                   !replica.is_object_storage_replica();
+                        })) {
+                        // 使用文件的读取路径可以按逻辑键解析存储位置。
+                        return tl::make_unexpected(ErrorCode::OBJECT_HAS_LEASE);
+                    }
                 }
 
-                const bool has_bucket_dfs_replica =
-                    bucket_allocator_ != nullptr &&
-                    metadata.HasReplica(&Replica::fn_is_dfs_replica);
                 if (metadata.TotalLength() == slice_length && !has_read_lease &&
-                    !has_bucket_dfs_replica && !restore_missing_bucket_dfs) {
+                    !requires_fresh_object_replicas &&
+                    !(bucket_allocator_ != nullptr &&
+                      metadata.HasReplica(&Replica::fn_is_dfs_replica)) &&
+                    !restore_missing_bucket_dfs) {
                     metadata.client_id = client_id;
                     metadata.put_start_time = now;
+                    metadata.object_storage_write_attempt.reset();
 
                     // Mark COMPLETE → PROCESSING so readers won't see stale
                     // data mid-transfer.  The key becomes unreadable until
@@ -6225,7 +6557,9 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
                 // old metadata so an allocation failure leaves the old object
                 // readable instead of turning it into OBJECT_NOT_FOUND.
                 std::optional<std::vector<Replica>> replacement_replicas;
-                if (has_read_lease) {
+                // 桶式 DFS 按逻辑键索引预留空间，
+                // 因此先释放旧的预留，才能分配替换空间。
+                if (has_read_lease || requires_fresh_object_replicas) {
                     auto grown = accessor.Grow(SaturatingMultiply(
                         slice_length, allocation_config.replica_num));
                     if (!grown) {
@@ -6239,6 +6573,15 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
                     }
                     replacement_replicas.emplace(
                         std::move(allocation_result.value()));
+                    // 先拿到新对象授权再拆开旧值。比如 GC 高水位阻止 obj-B 获准，
+                    // 旧的 obj-A 仍然可供当前读者和下一次重试使用。
+                    if (config.os_replica_num) {
+                        auto authorized = AuthorizeObjectStorage(
+                            client_id, object_id.tenant_id, key, slice_length,
+                            *replacement_replicas);
+                        if (!authorized)
+                            return tl::make_unexpected(authorized.error());
+                    }
                 }
 
                 // A query granted before this write lock can retain its
@@ -6258,8 +6601,11 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
                 if (!old_replicas.empty()) {
                     FreeDfsReplicas(key, old_replicas);
                     std::lock_guard lock(discarded_replicas_mutex_);
-                    discarded_replicas_.emplace_back(std::move(old_replicas),
-                                                     release_at);
+                    // 旧内存副本延迟到已有窗口结束再释放；旧物理对象由日志和 GC
+                    // 分别追踪，替换过程不可提前删除任一类资源。
+                    discarded_replicas_.emplace_back(
+                        std::move(old_replicas),
+                        std::max(release_at, metadata.EvictionDeadline()));
                 }
                 // The replacement is published under this same lock, so no
                 // reader or writer finds the key between the two objects.
@@ -6297,7 +6643,8 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
     // Over-quota is rejected outright. Making room is the namespace policy's
     // maintenance pass, not the write path's: this write fails, the evictor
     // builds headroom, the next one succeeds.
-    auto result = AdmitWithDfsRecovery(config, admit);
+    auto result = AdmitWithDfsRecovery(config, admit, revocation,
+                                       weight_group_operation_lock, group_id);
     if (result && weight_group_operation_lock) {
         weight_manager_.RecordImportWrite(object_id.tenant_id, group_id);
     }
@@ -6333,6 +6680,28 @@ MasterService::BatchUpsertStart(const UUID& client_id,
                                 const TenantId& tenant_id,
                                 const std::vector<uint64_t>& slice_lengths,
                                 const ReplicateConfig& config) {
+    return BatchWriteStart(client_id, keys, tenant_id, slice_lengths, config,
+                           true);
+}
+
+std::vector<tl::expected<std::vector<Replica::Descriptor>, ErrorCode>>
+MasterService::BatchPutStart(const UUID& client_id,
+                             const std::vector<std::string>& keys,
+                             const TenantId& tenant_id,
+                             const std::vector<uint64_t>& slice_lengths,
+                             const ReplicateConfig& config) {
+    return BatchWriteStart(client_id, keys, tenant_id, slice_lengths, config,
+                           false);
+}
+
+std::vector<tl::expected<std::vector<Replica::Descriptor>, ErrorCode>>
+// 批量 Start 先按键申请，再处理各自的持久化等待。若一项失败，
+// 结果留在这个键的槽位，其他可获准的键仍能继续。
+MasterService::BatchWriteStart(const UUID& client_id,
+                               const std::vector<std::string>& keys,
+                               const TenantId& tenant_id,
+                               const std::vector<uint64_t>& slice_lengths,
+                               const ReplicateConfig& config, bool upsert) {
     assert(tenant_id.IsValid());
     if (keys.size() != slice_lengths.size()) {
         LOG(ERROR) << "BatchUpsertStart: keys.size()=" << keys.size()
@@ -6355,10 +6724,31 @@ MasterService::BatchUpsertStart(const UUID& client_id,
         results;
     results.reserve(keys.size());
     ReplicateConfig key_config = config;
+    size_t first_pending = 0;
     for (size_t i = 0; i < keys.size(); ++i) {
         key_config.SetKeyIds(config, i);
-        results.emplace_back(UpsertStart(client_id, keys[i], tenant_id,
-                                         slice_lengths[i], key_config));
+        auto result = upsert ? UpsertStartImpl(client_id, keys[i], tenant_id,
+                                               slice_lengths[i], key_config)
+                             : PutStartImpl(client_id, keys[i], tenant_id,
+                                            slice_lengths[i], key_config);
+        if (!upsert && i == 0 && config.prefer_alloc_in_same_node && result) {
+            for (const auto& replica : *result) {
+                if (!replica.is_memory_replica()) continue;
+                const auto& endpoint =
+                    replica.get_memory_descriptor()
+                        .buffer_descriptor.transport_endpoint_;
+                if (!endpoint.empty()) key_config.preferred_segment = endpoint;
+            }
+        }
+        results.emplace_back(std::move(result));
+        if (config.os_replica_num &&
+            (i + 1 == keys.size() ||
+             i + 1 - first_pending >= oplog_batch_max_entries_)) {
+            for (; first_pending <= i; ++first_pending) {
+                auto& pending = results[first_pending];
+                pending = AwaitObjectAuthorization(std::move(pending));
+            }
+        }
     }
     return results;
 }
@@ -6405,8 +6795,11 @@ auto MasterService::EvictDiskReplicaImpl(const UUID& client_id,
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
 
-    auto target_pred = [this, replica_type, &client_id,
+    // 句柄上报可能迟到，带预期 ID 时只处理精确副本。
+    // 例如旧 offload 报告不能把正在处理的新对象写入当成可删的旧值。
+    auto target_pred = [replica_type, &client_id,
                         expected_replica_id](const Replica& r) {
+        if (expected_replica_id && r.id() != *expected_replica_id) return false;
         if (replica_type == ReplicaType::DISK) {
             return r.is_disk_replica();
         } else if (replica_type == ReplicaType::LOCAL_DISK) {
@@ -6414,23 +6807,14 @@ auto MasterService::EvictDiskReplicaImpl(const UUID& client_id,
                    r.get_descriptor().get_local_disk_descriptor().client_id ==
                        client_id;
         } else if (replica_type == ReplicaType::DFS) {
-            return use_kvcs_ && expected_replica_id != nullptr &&
-                   r.is_dfs_replica() && r.id() == *expected_replica_id;
+            return r.is_dfs_replica();
         }
         return false;
     };
 
-    if (expected_replica_id != nullptr &&
-        !metadata.HasReplica([&](const Replica& r) {
-            return target_pred(r) && r.id() == *expected_replica_id;
-        })) {
-        // The replica the caller failed on is no longer the current record:
-        // it was replaced or already evicted. Leave whatever is there now
-        // untouched and report the precondition miss.
-        LOG(INFO) << "key=" << key << ", replica_id=" << *expected_replica_id
-                  << ", info=eviction_precondition_miss";
-        return false;
-    }
+    // 存储下沉任务上报的可能是上一笔写入的副本。
+    // 如果已经找不到该副本，不能给正在处理的新值追加逻辑 REMOVE。
+    if (!metadata.HasReplica(target_pred)) return false;
 
     if (enable_oplog_ && ordered_oplog_writer_) {
         auto remaining =
@@ -7341,9 +7725,12 @@ auto MasterService::Remove(const std::string& key, const TenantId& tenant_id,
     return RemoveObject(key, tenant_id, force, false);
 }
 
-auto MasterService::RemoveObject(const std::string& key,
-                                 const TenantId& tenant_id, bool force,
-                                 bool allow_managed_weight)
+// 对象相关移除要等日志和本地摘除。因此底层先收集完成凭证，
+// 单个、批量和按条件删除都可把业务锁释放后再等待。
+auto MasterService::RemoveObjectImpl(
+    const std::string& key, const TenantId& tenant_id, bool force,
+    bool allow_managed_weight,
+    std::vector<std::shared_future<ErrorCode>>& completions)
     -> tl::expected<void, ErrorCode> {
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
     const auto object_id = MakeObjectIdentityForRequest(key, tenant_id);
@@ -7366,15 +7753,16 @@ auto MasterService::RemoveObject(const std::string& key,
     }
 
     if (enable_ha_ && enable_oplog_) {
-        return MarkRemovedAndPersist(object_id.tenant_id, key, metadata);
+        return MarkRemovedAndPersist(object_id.tenant_id, key, metadata,
+                                     completions);
     }
     accessor.Erase();
     return {};
 }
 
 tl::expected<void, ErrorCode> MasterService::MarkRemovedAndPersist(
-    const TenantId& tenant_id, const std::string& key,
-    ObjectMetadata& metadata) {
+    const TenantId& tenant_id, const std::string& key, ObjectMetadata& metadata,
+    std::vector<std::shared_future<ErrorCode>>& completions) {
     auto reservation = ReserveBatchOpLogSlot();
     if (!reservation) {
         return tl::make_unexpected(reservation.error());
@@ -7384,13 +7772,11 @@ tl::expected<void, ErrorCode> MasterService::MarkRemovedAndPersist(
                            [&removed_ids](const Replica& replica) {
                                removed_ids.push_back(replica.id());
                            });
-    auto persist_result = AppendReservedOpLogWithDurableFinalize(
+    // 把确切要移除的副本 ID 放进持久化回调。若仍有其他副本可读，
+    // 回调只摘除本次选中的部分。
+    auto persist_result = AppendReplicaRemovalWithCompletion(
         std::move(reservation.value()), OpType::REMOVE, tenant_id.value(), key,
-        {},
-        [this, removed_ids =
-                   std::move(removed_ids)](const OpLogEntry& durable_entry) {
-            FinalizeRemovedReplicasAfterDurable(durable_entry, removed_ids);
-        });
+        {}, std::move(removed_ids), completions);
     if (!persist_result) {
         return tl::make_unexpected(persist_result.error());
     }
@@ -7474,7 +7860,8 @@ MasterService::RemoveResult MasterService::RemoveTenantObjects(
             metadata.TotalLength() *
             metadata.CountReplicas(&Replica::fn_is_memory_replica);
         if (enable_ha_ && enable_oplog_) {
-            if (!MarkRemovedAndPersist(tenant_id, candidate.key, metadata)) {
+            if (!MarkRemovedAndPersist(tenant_id, candidate.key, metadata,
+                                       result.completions)) {
                 result.skipped_object = true;
                 continue;
             }
@@ -7510,10 +7897,16 @@ auto MasterService::RemoveByRegex(const std::string& regex_pattern,
 
     VLOG(1) << "action=remove_by_regex, pattern=" << regex_pattern
             << ", removed_count=" << result.removed_count;
+    // 按正则删除的调用也等待本地完成。后端失败时返回持久化错误，
+    // 不会仅根据已排队的数量汇报成功。
+    shared_lock.unlock();
+    auto completed = WaitReplicaRemovals(result.completions);
+    if (!completed) return tl::make_unexpected(completed.error());
     return result.removed_count;
 }
 
 long MasterService::RemoveAll(bool force) {
+    std::vector<std::shared_future<ErrorCode>> completions;
     long removed_count = 0;
     int64_t total_freed_size = 0;
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
@@ -7535,6 +7928,8 @@ long MasterService::RemoveAll(bool force) {
         [&](const TenantId& tenant_id, metadata::Namespace& /*ns*/) {
             const RemoveResult result =
                 RemoveTenantObjects(tenant_id, force, now, nullptr);
+            completions.insert(completions.end(), result.completions.begin(),
+                               result.completions.end());
             removed_count += result.removed_count;
             total_freed_size += result.freed_bytes;
             // Record the tenant only once the walk actually reached an object.
@@ -7570,6 +7965,8 @@ long MasterService::RemoveAll(bool force) {
     VLOG(1) << "action=remove_all_objects"
             << ", removed_count=" << removed_count
             << ", total_freed_size=" << total_freed_size;
+    shared_lock.unlock();
+    if (!WaitReplicaRemovals(completions)) return -1;
     return removed_count;
 }
 
@@ -7600,6 +7997,8 @@ long MasterService::RemoveAll(const TenantId& tenant_id, bool force) {
             << ", tenant_id=" << normalized_tenant.value()
             << ", removed_count=" << result.removed_count
             << ", total_freed_size=" << result.freed_bytes;
+    shared_lock.unlock();
+    if (!WaitReplicaRemovals(result.completions)) return -1;
     return result.removed_count;
 }
 
@@ -7611,6 +8010,9 @@ auto MasterService::BatchRemove(const std::vector<std::string>& keys,
 
     std::shared_lock<std::shared_mutex> snapshot_lock(master_state_mutex_);
 
+    // 为批量删除保留原请求序号，等日志和本地回调结束后逐项填写结果。
+    std::vector<std::pair<size_t, std::shared_future<ErrorCode>>>
+        object_removals;
     const auto now = std::chrono::system_clock::now();
     for (size_t original_idx = 0; original_idx < keys.size(); ++original_idx) {
         const std::string& key = keys[original_idx];
@@ -7673,14 +8075,23 @@ auto MasterService::BatchRemove(const std::vector<std::string>& keys,
         }
 
         if (enable_ha_ && enable_oplog_) {
-            results[original_idx] =
-                MarkRemovedAndPersist(normalized_tenant, key, metadata);
+            std::vector<std::shared_future<ErrorCode>> completions;
+            results[original_idx] = MarkRemovedAndPersist(
+                normalized_tenant, key, metadata, completions);
+            for (auto& completion : completions)
+                object_removals.emplace_back(original_idx,
+                                             std::move(completion));
             continue;
         }
         accessor.Erase();
         results[original_idx] = {};  // Success
     }
 
+    snapshot_lock.unlock();
+    for (const auto& [index, completion] : object_removals) {
+        const auto error = completion.get();
+        if (error != ErrorCode::OK) results[index] = tl::make_unexpected(error);
+    }
     return results;
 }
 
@@ -9651,7 +10062,23 @@ void MasterService::DiscardExpiredProcessingReplicas(
             continue;
         }
 
+        // 过期巡检跳过正在对象提交的 key。日志是否已经越过持久化边界
+        // 由提交回调决定，不能只看本地 processing 的时间。
+        if (accessor.GetState().object_storage_commit_pending) continue;
         auto& metadata = accessor.Get();
+        const auto ttl =
+            metadata.put_start_time + put_start_release_timeout_sec_;
+        if (metadata.object_storage_write_attempt &&
+            (!metadata.IsValid() ||
+             (ttl < now && !metadata.HasReplica(&Replica::fn_is_completed)))) {
+            auto revoke = BeginObjectWriteRevocation(accessor, ttl);
+            if (!revoke) {
+                LOG(WARNING)
+                    << "Cannot revoke abandoned object write for key=" << key
+                    << ", err=" << toString(revoke.error());
+            }
+            continue;
+        }
         if (!metadata.IsValid() ||
             metadata.AllReplicas(&Replica::fn_is_completed)) {
             metadata.ClearPendingSoftPinIfNoViableReplica();
@@ -9664,8 +10091,7 @@ void MasterService::DiscardExpiredProcessingReplicas(
             continue;
         }
 
-        const auto ttl =
-            metadata.put_start_time + put_start_release_timeout_sec_;
+        // 过期的对象写入沿用对象感知撤销，将历史变更写入日志再让回收接手。
         if (ttl < now) {
             const route::ObjectRef object = accessor.GetRef();
             const bool had_complete_replica =
@@ -11787,6 +12213,10 @@ std::string MasterService::SerializeMetadataForOpLogFromReplicaDescriptors(
     payload.hard_pinned = metadata.IsHardPinned();
     payload.object_checksum = metadata.GetPart(0).checksum();
     payload.residency_affinity_id = metadata.residency_affinity_id;
+    // 将尝试身份随逻辑元数据一起序列化，确保接任者能对当前提交做幂等核对。
+    if (metadata.object_storage_write_attempt)
+        payload.object_storage_write_attempt =
+            *metadata.object_storage_write_attempt;
     auto result = struct_pack::serialize(payload);
     return std::string(result.begin(), result.end());
 }
@@ -11881,8 +12311,8 @@ MasterService::AppendOpLogVisibleBeforeDurable(OpType type,
     entry.tenant_id = resolved_tenant.value();
     entry.object_key = key;
     entry.payload = payload;
-    auto pending = ordered_oplog_writer_->Commit(std::move(reservation.value()),
-                                                 std::move(entry), nullptr);
+    auto pending = CommitObjectAware(std::move(reservation.value()),
+                                     std::move(entry), nullptr);
     if (!pending) {
         return tl::unexpected(pending.error());
     }
@@ -11955,7 +12385,8 @@ tl::expected<OpLogEntry, ErrorCode>
 MasterService::AppendReservedOpLogWithDurableFinalize(
     OrderedOpLogWriter::Reservation&& reservation, OpType type,
     const std::string& tenant_id, const std::string& key,
-    const std::string& payload, DurableFinalizeCallback callback) {
+    const std::string& payload, DurableFinalizeCallback callback,
+    uint64_t* object_sequence) {
     if (!enable_oplog_) {
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
     }
@@ -11970,8 +12401,10 @@ MasterService::AppendReservedOpLogWithDurableFinalize(
     entry.tenant_id = resolved_tenant.value();
     entry.object_key = key;
     entry.payload = payload;
-    auto pending = ordered_oplog_writer_->Commit(std::move(reservation), entry,
-                                                 std::move(callback));
+    // 需要持久化回调的公共入口同样走对象变更装饰层。
+    // 这样其他介质的写入或删除也能在同一日志操作中更新受影响的对象登记。
+    auto pending = CommitObjectAware(std::move(reservation), entry,
+                                     std::move(callback), object_sequence);
     if (!pending) {
         return tl::unexpected(pending.error());
     }

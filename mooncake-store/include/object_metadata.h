@@ -134,6 +134,12 @@ struct ObjectMetadata {
     // otherwise be distinguished from the current write.
     HeapOptional<PendingSoftPinAction> pending_soft_pin_action;
 
+    // 跨越对象生命周期的写入要保留精确身份，
+    // 用于核对完成或撤销请求对应的尝试。
+    // 即使新值只申请内存份，也保存其对象生命周期身份。
+    // 例如覆盖后旧上传登记先被回收，当前写入仍能凭自己的身份完成。
+    HeapOptional<ObjectWriteAttempt> object_storage_write_attempt;
+
     // Committed attribution only; protected by the key's lock.
     std::string session_id;
     struct PendingSessionTag {

@@ -47,6 +47,11 @@ class MasterServiceTestPeer {
     ErrorCode SetBatchOpLogBackendForTesting(
         std::shared_ptr<HaKvBackend> backend);
 
+    // 使用内存 HA 日志观察对象提交与恢复。
+    // 夹具刻意不启动远端 I/O，也不启动清理 worker。
+    StandbyMetadataStore& EnableObjectRecordsForTesting(
+        const ObjectStorageConfig& config);
+
     void SetBatchOpLogWriterFactoryForTesting(
         MasterService::BatchOpLogWriterFactory factory);
 
@@ -62,6 +67,13 @@ class MasterServiceTestPeer {
     // Drive one eviction cycle synchronously, without the periodic worker.
     void RunBatchEvictForTesting(double evict_ratio_target,
                                  double evict_ratio_lowerbound);
+
+    // 在与线上 worker 相同的锁下读取清理期限。测试用它比较重复通知
+    // 前后的调度状态，避免依赖墙钟睡眠。
+    auto ObjectCleanupDeadline(const std::string& name) {
+        std::lock_guard lock(service_.object_storage_mutex_);
+        return service_.object_pending_deadlines_.at(name).run_at;
+    }
 
     void RunNoFBatchEvictForTesting(double evict_ratio_target,
                                     double evict_ratio_lowerbound);
@@ -89,6 +101,10 @@ class MasterServiceTestPeer {
         const std::function<void(const TenantId&, metadata::Namespace&)>& visit)
         const {
         service_.VisitNamespaces(visit);
+    }
+
+    static auto KvMediaMasksForMetadata(const ObjectMetadata& metadata) {
+        return MasterService::KvMediaMasksForMetadata(metadata);
     }
 
     // Enable epoch bookkeeping without starting a live KV event publisher.

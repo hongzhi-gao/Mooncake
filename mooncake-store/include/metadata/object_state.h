@@ -19,6 +19,9 @@ namespace route {
 struct ObjectState {
     // A primary write or a background task is in flight for this key.
     bool is_processing{false};
+    // End 已排队但尚未完成持久化回调时置位。撤销、过期清理等路径据此
+    // 避免和即将发布的同一次写入竞争。
+    bool object_storage_commit_pending{false};
     // KV event state fits in the padding after `is_processing`, so it adds
     // zero bytes to KeySlot. Announcements may outlive availability while a
     // removed replica waits for durable finalization.

@@ -98,14 +98,22 @@ class OrderedOpLogWriter {
         DurableCallback callback);
     void Abort(Reservation&& reservation);
 
-    // Return a future for durability, independently of callback completion,
-    // without blocking the calling thread. An already-covered sequence is
-    // immediately ready with OK, even after terminal failure or Stop().
-    // Otherwise, terminal failure completes it with the terminal error, and
-    // Stop() completes it with UNAVAILABLE_IN_CURRENT_STATUS. Promises are
-    // fulfilled outside the writer mutex. Callers can co_await the future and
-    // use via(executor) to select the continuation's execution context.
+    // 返回只等待日志持久化的 future，与本地回调何时完成无关。
+    // 这不会阻塞调用线程；若序号已经覆盖，
+    // 即使发生终止错误或 Stop() 后也会立即返回 OK。
+    // 仍未覆盖的序号若遇到终止错误，会收到该错误。
+    // Stop() 或取消等待会返回 UNAVAILABLE_IN_CURRENT_STATUS。
+    // 在写入器的互斥锁外兑现承诺，调用方可通过 co_await 等待，
+    // 并用 via(executor) 选择后续代码的执行上下文。
+    // 序号已经持久化时立即成功。否则在后台写入确认或释放等待者时完成，
+    // 调用者可在这里等待，而无需持有业务键的锁。
     async_simple::Future<ErrorCode> AwaitDurable(uint64_t sequence);
+
+    // 关停后拒绝新预留和提交，包括之前已保留槽位的调用。
+    // 同时释放等待尚未落盘序号的调用。
+    // 已接受的写入和回调继续完成，
+    // 已覆盖的序号仍返回 OK。
+    void CancelDurabilityWaits();
 
     bool IsAccepting() const;
     ErrorCode LastError() const;
