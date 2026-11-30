@@ -15,11 +15,23 @@ template <typename T>
 using WeightRpcResult =
     tl::expected<tl::expected<T, WeightManagementError>, ErrorCode>;
 
+// COMPLETE 表示确认上传完成，NOT_STARTED 表示能排除本次写入，UNKNOWN
+// 表示响应超时等原因使结果无法确认。后两种状态会走不同的回收路径。
+enum class ObjectUploadOutcome : uint8_t {
+    COMPLETE,
+    NOT_STARTED,
+    UNKNOWN,
+    NOT_WRITTEN = NOT_STARTED
+};
+
+// key 选中逻辑 KV。对象写入还附上副本 ID 和不可复用的 token，让 End
+// 只能完成发出这条 RPC 时对应的尝试，避免把旧请求套到当前值上。
 struct ObjectMeta {
     std::string key;
     std::optional<uint64_t> object_checksum;
+    std::optional<ObjectWriteAttempt> object_storage_target = std::nullopt;
 };
-YLT_REFL(ObjectMeta, key, object_checksum);
+YLT_REFL(ObjectMeta, key, object_checksum, object_storage_target);
 
 enum class ReplicaActionType {
     ADD = 0,

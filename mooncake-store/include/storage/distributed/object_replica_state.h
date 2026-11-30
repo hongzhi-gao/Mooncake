@@ -6,21 +6,9 @@
 #include <vector>
 
 #include "replica.h"
+#include "config/object_storage_config.h"
 
 namespace mooncake {
-
-// Non-secret identity of the storage namespace. Credentials stay process-local.
-struct ObjectReplicaTarget {
-    std::string provider;
-    std::string endpoint;
-    std::string bucket;
-    std::string region;
-    std::string prefix;
-    bool path_style{false};
-    YLT_REFL(ObjectReplicaTarget, provider, endpoint, bucket, region, prefix,
-             path_style);
-    bool operator==(const ObjectReplicaTarget&) const = default;
-};
 
 // Object addressing only; this review unit does not add a Store replica type.
 struct ObjectStorageLocation {
@@ -35,9 +23,9 @@ enum class ObjectUploadPhase : uint8_t {
     RETIRED = 2,
 };
 
-// No logical head or commit flag: visibility is owned by Master metadata.
-// A retired, uncertain upload remains tracked even after a successful DELETE,
-// because its single authorized PUT can still materialize later.
+// 此处只记录对象事实，逻辑键的可见性由 Master 元数据决定。
+// 可扫描命名空间内，结果不确定的退役上传会保留一段有限时间。
+// 记录移交后才出现的 PUT 由孤儿扫描回收。
 struct ObjectUploadRecord {
     ObjectReplicaTarget target;
     std::string tenant_id;
@@ -47,9 +35,12 @@ struct ObjectUploadRecord {
     ObjectStorageLocation object;
     ObjectUploadPhase phase{ObjectUploadPhase::AUTHORIZED};
     uint64_t not_before_ms{0};
+    // 标记客户端已确认上传结束。超时后对象即使已退役，也可能晚于第一次 DELETE 到达。
     bool upload_finished{false};
+    // 任何服务过此不可变对象的 Master 可授予的最大读租约时长。
+    struct_pack::compatible<uint64_t, 1> read_lease_ttl_ms;
     YLT_REFL(ObjectUploadRecord, target, tenant_id, key, writer, replica_id,
-             object, phase, not_before_ms, upload_finished);
+             object, phase, not_before_ms, upload_finished, read_lease_ttl_ms);
 };
 
 // One ordered-log entry changes visibility and its upload/retirement
@@ -60,8 +51,14 @@ struct ObjectReplicaMutation {
     std::vector<std::string> forget;
     std::string metadata_payload;
     bool remove_value{false};
+    // 超时退役记录可移交命名空间的孤儿回收，移交不表示已确认上传完成。
+    // 带任期保护的日志回放会分别校验两类清理列表。
+    // 该列表表示保留期已过并移交孤儿扫描。回放仍会核对目标与对象身份，
+    // 保证这种忘记操作只能针对允许移交的退役记录。
+    struct_pack::compatible<std::vector<std::string>, 1> expired_forget;
+    struct_pack::compatible<std::vector<std::string>, 1> orphan_deletes;
     YLT_REFL(ObjectReplicaMutation, target, records, forget, metadata_payload,
-             remove_value);
+             remove_value, expired_forget, orphan_deletes);
 };
 
 struct ObjectReplicaSnapshot {

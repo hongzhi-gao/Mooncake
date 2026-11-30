@@ -23,12 +23,15 @@ namespace mooncake {
 
 namespace {
 
-// RPC layouts before physical placement was added. Keep the upstream HCA
-// versions unchanged so older readers never interpret placement as HCA data.
-struct LegacyReplicateConfig {
+// 含对象份数和会话 ID 的布局，尚不含放置和亲和字段。
+// 对象份数加入前的请求布局由协调升级用例覆盖。
+// 夹具包含对象份数字段，以便继续验证其余请求扩展在两种布局之间往返。
+// 更早的对象前布局在协调升级用例里单独验证。
+struct SessionReplicateConfig {
     size_t replica_num{1};
     size_t nof_replica_num{0};
     size_t dfs_replica_num{0};
+    size_t os_replica_num{0};
     SoftPinAction soft_pin_action{SoftPinAction::PRESERVE};
     std::optional<uint64_t> soft_pin_ttl_ms{};
     bool with_hard_pin{false};
@@ -46,6 +49,7 @@ struct HcaReplicateConfig {
     size_t replica_num{1};
     size_t nof_replica_num{0};
     size_t dfs_replica_num{0};
+    size_t os_replica_num{0};
     SoftPinAction soft_pin_action{SoftPinAction::PRESERVE};
     std::optional<uint64_t> soft_pin_ttl_ms{};
     bool with_hard_pin{false};
@@ -62,11 +66,12 @@ struct HcaReplicateConfig {
         per_key_preferred_hca_names;
 };
 
-// Current upstream RPC layout, before this branch's physical placement fields.
+// 已有对象份数和驻留亲和字段，但尚没有放置字段的布局。
 struct ResidencyReplicateConfig {
     size_t replica_num{1};
     size_t nof_replica_num{0};
     size_t dfs_replica_num{0};
+    size_t os_replica_num{0};
     SoftPinAction soft_pin_action{SoftPinAction::PRESERVE};
     std::optional<uint64_t> soft_pin_ttl_ms{};
     bool with_hard_pin{false};
@@ -106,12 +111,14 @@ struct HcaSegment {
 };
 
 TEST(PlacementRpcTest, LegacyLayoutsRemainCompatibleInBothDirections) {
-    LegacyReplicateConfig legacy;
+    SessionReplicateConfig legacy;
+    legacy.os_replica_num = 1;
     legacy.host_id = "host1";
     legacy.session_ids = std::vector<std::string>{"session1"};
     auto decoded = struct_pack::deserialize<ReplicateConfig>(
         struct_pack::serialize(legacy));
     ASSERT_TRUE(decoded);
+    EXPECT_EQ(decoded->os_replica_num, 1);
     EXPECT_EQ(decoded->host_id, "host1");
     EXPECT_EQ(decoded->SessionId(), "session1");
     EXPECT_FALSE(decoded->requester_placement);
@@ -123,11 +130,12 @@ TEST(PlacementRpcTest, LegacyLayoutsRemainCompatibleInBothDirections) {
     const auto bytes = struct_pack::serialize(*decoded);
     auto restored = struct_pack::deserialize<ReplicateConfig>(bytes);
     ASSERT_TRUE(restored);
-    ASSERT_TRUE(restored->requester_placement);
-    EXPECT_EQ(*restored->requester_placement, *decoded->requester_placement);
-    EXPECT_EQ(*restored->requester_self_id, "rack1.host1#g3");
-    auto old_reader = struct_pack::deserialize<LegacyReplicateConfig>(bytes);
+    EXPECT_EQ(restored->requester_placement, decoded->requester_placement);
+    EXPECT_EQ(restored->requester_self_id, decoded->requester_self_id);
+    EXPECT_EQ(restored->fabric_domain, decoded->fabric_domain);
+    auto old_reader = struct_pack::deserialize<SessionReplicateConfig>(bytes);
     ASSERT_TRUE(old_reader);
+    EXPECT_EQ(old_reader->os_replica_num, 1);
     EXPECT_EQ(old_reader->host_id, "host1");
     ASSERT_TRUE(old_reader->session_ids);
     EXPECT_EQ(old_reader->session_ids->front(), "session1");

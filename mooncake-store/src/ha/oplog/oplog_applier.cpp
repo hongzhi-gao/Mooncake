@@ -1,3 +1,4 @@
+#include "metadata_wire_compat.h"
 #include "ha/oplog/oplog_applier.h"
 
 #include <glog/logging.h>
@@ -193,7 +194,9 @@ void OpLogApplier::ApplyPutEnd(const OpLogEntry& entry) {
 
     // Deserialize payload using struct_pack (msgpack binary format)
     MetadataPayload payload;
-    auto result = struct_pack::deserialize_to(payload, entry.payload);
+    // 回放普通 PUT_END 也可能遇到升级前写入的负载；通过兼容解码器读旧布局，
+    // 再用现有备库元数据路径应用到逻辑键。
+    auto result = DeserializeMetadataPayload(payload, entry.payload);
     if (result != struct_pack::errc::ok) {
         LOG(ERROR) << "OpLogApplier: failed to deserialize payload for key="
                    << entry.object_key << ", sequence_id=" << entry.sequence_id

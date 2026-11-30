@@ -25,13 +25,15 @@ namespace mooncake {
 /**
  * @brief Type of buffer allocator used in the system
  */
+// 枚举值会随 RPC 传输。对象类型使用独立值，已有副本类型仍沿用各自的编号。
 enum class ReplicaType {
-    MEMORY = 0,      // Memory replica
-    DISK = 1,        // Disk replica
-    LOCAL_DISK = 2,  // Local disk replica
-    NOF_SSD = 3,     // Nvme-oF SSD replica
-    ALL = 4,         // All synchronous replicas in put finalize path
-    DFS = 100,       // Distributed filesystem page-offset replica
+    MEMORY = 0,            // 内存副本
+    DISK = 1,              // 磁盘副本
+    LOCAL_DISK = 2,        // 本地磁盘副本
+    NOF_SSD = 3,           // 通过 NVMe-oF 访问的固态盘副本
+    ALL = 4,               // 完成写入时一并提交的所有同步副本
+    OBJECT_STORAGE = 101,  // 共享且不可变的对象副本
+    DFS = 100,             // 用页偏移定位的分布式文件系统副本
 };
 
 /**

@@ -6,6 +6,9 @@
 
 namespace mooncake {
 
+// 写模式随对象描述符传输。当前 SYNC 表示客户端上传完成后才能请求发布。
+enum class ObjectStorageWriteMode : uint8_t { SYNC };
+
 // 集群共享的非秘密配置。访问凭据始终留在各自进程内。
 // 例如两个进程都指向同一个 MinIO endpoint、bucket 和 prefix，就能
 // 使用同一命名空间。各进程可以分别加载自己的访问凭据。
