@@ -43,6 +43,8 @@ _CPP_PUBLIC_NAMES = {
     "ReplicaStatus",
     "MemoryDescriptor",
     "DiskDescriptor",
+    # 把对象描述符纳入两条门面导入路径的检查，避免绑定已经增加而公开入口漏掉。
+    "ObjectStorageDescriptor",
     "ReplicaDescriptor",
     "Descriptor",
     "TaskType",

@@ -35,6 +35,7 @@
 #include "ha/oplog/oplog_applier.h"
 #include "ha/oplog/ordered_oplog_writer.h"
 #include "types.h"
+#include "storage/distributed/object_storage_adapter.h"
 
 namespace mooncake::test {
 
@@ -1321,6 +1322,95 @@ TEST_F(MasterServiceHATest,
     EXPECT_TRUE(NeedMemoryEvictionForTesting(service));
 }
 
+// 旧对象的过期清理虽然已排队，尚未完成时不能让新 Put 误报成功。
+// 回调收尾后才允许按当前键状态正常重试。
+TEST_F(MasterServiceHATest, ObjectPutDoesNotSucceedOnQueuedStaleCleanup) {
+    MasterService service(MakeStrictHAConfig());
+    MasterServiceTestPeer peer(service);
+    ASSERT_EQ(peer.SetBatchOpLogBackendForTesting(
+                  std::make_shared<FakeBatchHaKvBackend>()),
+              ErrorCode::OK);
+    peer.EnableObjectRecordsForTesting({});
+    auto disk_owner = generate_uuid();
+    auto object = MakeStandbyObject("stale", "disk");
+    object.metadata.replicas = {
+        MakeStandbyLocalDiskReplica(disk_owner, "disk")};
+    ASSERT_TRUE(service.RestoreFromStandbySnapshot({object}, 0, {}));
+    auto owner = peer.FindClientRecord(disk_owner);
+    ASSERT_TRUE(owner);
+    const auto now = ClientLivenessRecord::Clock::now();
+    const auto zero = ClientLivenessRecord::Clock::duration::zero();
+    owner->Evaluate(now, zero, zero);
+    owner->Evaluate(now, zero, zero);
+    ASSERT_FALSE(owner->ShouldRetainResources());
+    ReplicateConfig placement;
+    placement.replica_num = 0;
+    placement.os_replica_num = 1;
+    auto result = service.PutStart(generate_uuid(), "stale", kDefaultTenant,
+                                   1024, placement);
+    ASSERT_FALSE(result);
+    EXPECT_EQ(result.error(), ErrorCode::REPLICA_IS_NOT_READY);
+}
+
+// 把失效本地磁盘句柄的处理与对象提交交错，验证旧代次回报不会破坏
+// 正在等待持久化的新对象值。
+TEST_F(MasterServiceHATest, StaleLocalDiskEvictionDuringObjectCommit) {
+    const std::string key = "stale-local-disk-evict";
+    auto config = MakeStrictHAConfig();
+    MasterService service(config);
+    MasterServiceTestPeer peer(service);
+    auto backend = std::make_shared<FakeBatchHaKvBackend>();
+    auto* log = InstallGatedWriter(service, backend);
+    ObjectStorageConfig storage;
+    storage.enabled = true;
+    storage.target = {
+        "s3", "https://example.test", "bucket", "region", "prefix", true};
+    peer.EnableObjectRecordsForTesting(storage);
+    ReplicateConfig placement;
+    placement.replica_num = 0;
+    placement.os_replica_num = 1;
+    const auto writer = generate_uuid();
+    auto original =
+        service.PutStart(writer, key, kDefaultTenant, 64, placement);
+    ASSERT_TRUE(original);
+    const auto attempt = *original->front().object_write_attempt;
+    StandbyMetadataStore standby;
+    OpLogApplier applier(&standby, config.cluster_id);
+    OpLogBatchStandbyReader reader(config.cluster_id, *backend, applier);
+    ASSERT_EQ(reader.PollOnce().error, ErrorCode::OK);
+    auto prefix = reader.GetLastAppliedDurablePrefix();
+    ASSERT_TRUE(prefix);
+    ASSERT_TRUE(log->PauseCallbacksAfter(prefix->last_seq));
+    auto end = std::async(std::launch::async, [&] {
+        return service.PutEnd(writer, ObjectMeta{key, std::nullopt, attempt},
+                              kDefaultTenant, ReplicaType::ALL);
+    });
+    auto submitted = log->WaitForSubmittedCount(2, std::chrono::seconds(3));
+    if (!submitted) log->ResumeCallbacks();
+    ASSERT_TRUE(submitted);
+    OpLogBatchStorage oplog(config.cluster_id, *backend);
+    OpLogBatchRecord batch;
+    ReadBatchEventually(oplog, 2, batch);
+    EXPECT_EQ(reader.PollOnce().error, ErrorCode::OK);
+    EXPECT_TRUE(standby.GetMetadata(kDefaultTenant.value(), key));
+    auto evicted = service.EvictDiskReplica(writer, key, kDefaultTenant,
+                                            ReplicaType::LOCAL_DISK);
+    log->ResumeCallbacks();
+    ASSERT_TRUE(evicted);
+    ASSERT_TRUE(end.get());
+    ASSERT_TRUE(service.PutStart(writer, "after-eviction", kDefaultTenant, 64,
+                                 placement));
+    ASSERT_EQ(reader.PollOnce().error, ErrorCode::OK);
+    auto live = service.GetReplicaList(key, kDefaultTenant);
+    ASSERT_TRUE(live);
+    ASSERT_EQ(live->replicas.size(), 1);
+    ASSERT_TRUE(live->replicas.front().is_object_storage_replica());
+    auto record = standby.FindObjectUpload(attempt.token);
+    ASSERT_TRUE(record);
+    EXPECT_TRUE(standby.GetMetadata(kDefaultTenant.value(), key));
+    EXPECT_EQ(record->phase, ObjectUploadPhase::UPLOADED);
+}
+
 // 模拟接任期间原内存所有者尚未重新挂载，先完成对象替换，再检查
 // 恢复的地址仍按既有规则保留。
 TEST_F(MasterServiceHATest, RecoveredMemorySurvivesObjectUpsertBeforeRemount) {
@@ -1352,6 +1442,45 @@ TEST_F(MasterServiceHATest, RecoveredMemorySurvivesObjectUpsertBeforeRemount) {
     EXPECT_EQ(early.error(), ErrorCode::REPLICA_IS_NOT_READY);
     ASSERT_TRUE(service.ReMountSegment({MakeSegment(endpoint)}, writer));
     EXPECT_TRUE(service.UpsertStart(writer, key, kDefaultTenant, 64, object));
+}
+
+// 内存替换带有旧对象生命周期身份时，仍须尊重已经授出的读租约，
+// 不能因为本次只写内存就立即结束旧值保护。
+TEST_F(MasterServiceHATest, TrackedMemoryUpsertHonorsActiveReadLease) {
+    auto config = MakeStrictHAConfig();
+    config.default_kv_lease_ttl = 60000;
+    MasterService service(config);
+    MasterServiceTestPeer peer(service);
+    ASSERT_EQ(peer.SetBatchOpLogBackendForTesting(
+                  std::make_shared<FakeBatchHaKvBackend>()),
+              ErrorCode::OK);
+    ObjectStorageConfig storage;
+    storage.enabled = true;
+    storage.target = {
+        "s3", "https://example.test", "bucket", "region", "prefix", true};
+    peer.EnableObjectRecordsForTesting(storage);
+    const auto writer = PrepareSimpleSegment(service).client_id;
+    const std::string key = "object-then-memory";
+    ReplicateConfig object;
+    object.replica_num = 0;
+    object.os_replica_num = 1;
+    auto first = service.PutStart(writer, key, kDefaultTenant, 64, object);
+    ASSERT_TRUE(first);
+    ASSERT_TRUE(first->front().object_write_attempt);
+    ASSERT_TRUE(service.PutEnd(
+        writer, {key, std::nullopt, *first->front().object_write_attempt},
+        kDefaultTenant, ReplicaType::ALL));
+    ReplicateConfig memory;
+    auto next = service.UpsertStart(writer, key, kDefaultTenant, 64, memory);
+    ASSERT_TRUE(next);
+    ASSERT_TRUE(next->front().object_write_attempt);
+    ASSERT_TRUE(service.UpsertEnd(
+        writer, {key, std::nullopt, *next->front().object_write_attempt},
+        kDefaultTenant, ReplicaType::ALL));
+    ASSERT_TRUE(service.GetReplicaList(key, kDefaultTenant));
+    auto blocked = service.UpsertStart(writer, key, kDefaultTenant, 64, memory);
+    ASSERT_FALSE(blocked);
+    EXPECT_EQ(blocked.error(), ErrorCode::OBJECT_HAS_LEASE);
 }
 
 enum class AbandonedWrite { Expiry, InvalidMemory, Preemption, StalePut };
@@ -1488,6 +1617,173 @@ INSTANTIATE_TEST_SUITE_P(HA, AbandonedObjectUpsertTest,
 
 // 日志已持久化后仍卡住本地回调。此时 Remove 不能提前成功，
 // 因为下一笔 Put 仍可能看到尚未摘除的旧值。
+// 固定住日志已持久化、但本地摘除未完成的窗口，检查各种移除入口
+// 不会过早返回，后续 Put 能在真正摘除后写同一个 key。
+TEST_F(MasterServiceHATest, ObjectRemovalsWaitForLocalFinalize) {
+    for (const std::string operation :
+         {"remove", "batch", "regex", "tenant", "all", "clear", "segment"}) {
+        SCOPED_TRACE(operation);
+        auto config = MakeStrictHAConfig();
+        config.oplog_batch_max_entries = 1;
+        MasterService service(config);
+        MasterServiceTestPeer peer(service);
+        auto backend = std::make_shared<BlockingBatchHaKvBackend>();
+        auto* log = InstallGatedWriter(service, backend);
+        ObjectStorageConfig storage;
+        storage.enabled = true;
+        storage.target = {
+            "s3", "https://example.test", "bucket", "region", "prefix", true};
+        peer.EnableObjectRecordsForTesting(storage);
+        const auto segment = PrepareSimpleSegment(service, "remove-memory");
+        const std::vector<std::string> keys = {"remove-0", "remove-1"};
+        ReplicateConfig placement;
+        placement.replica_num = 1;
+        placement.os_replica_num = 1;
+        for (const auto& key : keys) {
+            auto targets = service.PutStart(segment.client_id, key,
+                                            kDefaultTenant, 64, placement);
+            ASSERT_TRUE(targets);
+            ASSERT_TRUE(service.PutEnd(
+                segment.client_id,
+                ObjectMeta{key, std::nullopt,
+                           targets->front().object_write_attempt},
+                kDefaultTenant, ReplicaType::ALL));
+        }
+        OpLogBatchStorage batches(config.cluster_id, *backend);
+        DurablePrefix prefix;
+        ASSERT_EQ(batches.ReadDurablePrefix(prefix), ErrorCode::OK);
+        ASSERT_TRUE(log->PauseCallbacksAfter(prefix.last_seq));
+        // 即使调用者是原写入者，BatchReplicaClear 也必须尊重已有读租约。
+        std::this_thread::sleep_for(std::chrono::milliseconds(60));
+        backend->BlockTxn();
+        auto removal = std::async(std::launch::async, [&]() -> bool {
+            if (operation == "remove")
+                return service.Remove(keys[0], kDefaultTenant, true)
+                    .has_value();
+            if (operation == "batch") {
+                auto results = service.BatchRemove(keys, kDefaultTenant, true);
+                return results.size() == 2 && results[0] && results[1];
+            }
+            if (operation == "regex") {
+                auto result =
+                    service.RemoveByRegex("^remove-", kDefaultTenant, true);
+                return result && *result == 2;
+            }
+            if (operation == "tenant")
+                return service.RemoveAll(kDefaultTenant, true) == 2;
+            if (operation == "all") return service.RemoveAll(true) == 2;
+            auto result = service.BatchReplicaClear(
+                keys, segment.client_id,
+                operation == "segment" ? "remove-memory" : "");
+            return result && result->size() == 2;
+        });
+        // 即使断言失败，也要在异步 future 析构前释放阻塞点。
+        struct Release {
+            BlockingBatchHaKvBackend& backend;
+            GatedOrderedOpLogWriter& log;
+            ~Release() {
+                backend.AllowTxn();
+                log.ResumeCallbacks();
+            }
+        } release{*backend, *log};
+        ASSERT_TRUE(backend->WaitForBlockedTxn());
+        const auto last = prefix.last_seq + (operation == "remove" ? 1 : 2);
+        backend->AllowTxn();
+        auto durable = std::make_shared<std::promise<ErrorCode>>();
+        auto durable_result = durable->get_future();
+        [[maybe_unused]] auto waiter = log->AwaitDurable(last).thenValue(
+            [durable](ErrorCode error) { durable->set_value(error); });
+        ASSERT_EQ(durable_result.wait_for(std::chrono::seconds(2)),
+                  std::future_status::ready);
+        ASSERT_EQ(durable_result.get(), ErrorCode::OK);
+        EXPECT_EQ(removal.wait_for(std::chrono::milliseconds(50)),
+                  std::future_status::timeout);
+        if (operation != "segment") {
+            for (const size_t object_replicas : {0u, 1u}) {
+                ReplicateConfig retry;
+                retry.replica_num = 1;
+                retry.os_replica_num = object_replicas;
+                auto pending = service.PutStart(segment.client_id, keys[0],
+                                                kDefaultTenant, 64, retry);
+                ASSERT_FALSE(pending);
+                EXPECT_EQ(pending.error(), ErrorCode::OBJECT_REPLICA_BUSY);
+            }
+        }
+        log->ResumeCallbacks();
+        ASSERT_EQ(removal.wait_for(std::chrono::seconds(2)),
+                  std::future_status::ready);
+        ASSERT_TRUE(removal.get());
+        auto old = MasterServiceTestPeer::ReadObject(
+            service,
+            MasterServiceTestPeer::ObjectIdentity{kDefaultTenant, keys[0]});
+        if (operation == "segment") {
+            ASSERT_TRUE(old);
+            ASSERT_EQ(old->metadata().CountReplicas(), 1u);
+            EXPECT_TRUE(old->metadata()
+                            .GetAllReplicas()
+                            .front()
+                            .is_object_storage_replica());
+        } else {
+            ASSERT_FALSE(old);
+            ReplicateConfig retry;
+            retry.replica_num = 1;
+            auto recreated = service.PutStart(segment.client_id, keys[0],
+                                              kDefaultTenant, 64, retry);
+            ASSERT_TRUE(recreated);
+            ASSERT_TRUE(service.PutEnd(
+                segment.client_id,
+                ObjectMeta{keys[0], std::nullopt,
+                           recreated->front().object_write_attempt},
+                kDefaultTenant, ReplicaType::ALL));
+            EXPECT_TRUE(service.GetReplicaList(keys[0], kDefaultTenant));
+        }
+    }
+}
+
+// 注入持久化失败并断言删除将真实错误返回，避免把已排队误报为已删除。
+TEST_F(MasterServiceHATest, ObjectRemovalReturnsDurabilityFailure) {
+    for (const bool cancel : {false, true}) {
+        SCOPED_TRACE(cancel);
+        auto config = MakeStrictHAConfig();
+        MasterService service(config);
+        MasterServiceTestPeer peer(service);
+        auto backend = std::make_shared<FailingBatchHaKvBackend>();
+        auto* log = InstallGatedWriter(service, backend);
+        ObjectStorageConfig storage;
+        storage.enabled = true;
+        storage.target = {
+            "s3", "https://example.test", "bucket", "region", "prefix", true};
+        peer.EnableObjectRecordsForTesting(storage);
+        const auto writer = generate_uuid();
+        ReplicateConfig placement;
+        placement.replica_num = 0;
+        placement.os_replica_num = 1;
+        auto targets =
+            service.PutStart(writer, "remove", kDefaultTenant, 64, placement);
+        ASSERT_TRUE(targets);
+        ASSERT_TRUE(
+            service.PutEnd(writer,
+                           ObjectMeta{"remove", std::nullopt,
+                                      targets->front().object_write_attempt},
+                           kDefaultTenant, ReplicaType::ALL));
+        backend->SetTxnError(cancel ? ErrorCode::ETCD_OPERATION_ERROR
+                                    : ErrorCode::ETCD_TRANSACTION_FAIL);
+        auto removal = std::async(std::launch::async, [&] {
+            return service.Remove("remove", kDefaultTenant, true);
+        });
+        EXPECT_TRUE(backend->WaitForTxnCalls(1));
+        if (cancel) log->CancelDurabilityWaits();
+        const auto status = removal.wait_for(std::chrono::seconds(2));
+        if (status != std::future_status::ready) log->CancelDurabilityWaits();
+        ASSERT_EQ(status, std::future_status::ready);
+        auto result = removal.get();
+        ASSERT_FALSE(result);
+        EXPECT_EQ(result.error(), cancel
+                                      ? ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS
+                                      : ErrorCode::ETCD_TRANSACTION_FAIL);
+    }
+}
+
 // 第一次完成通知卡住在日志持久化时再发同样结果。
 // 两个调用应共用同一个序号，且都只能在这条日志持久化后完成。
 TEST_F(MasterServiceHATest, DuplicateObjectCompletionWaitsWithoutAppending) {
@@ -1549,6 +1845,351 @@ TEST_F(MasterServiceHATest, DuplicateObjectCompletionWaitsWithoutAppending) {
         DurablePrefix after;
         ASSERT_EQ(batches.ReadDurablePrefix(after), ErrorCode::OK);
         EXPECT_EQ(after.last_seq, before.last_seq + 1);
+    }
+}
+
+class GcObjectAdapter : public ObjectStorageAdapter {
+   public:
+    std::mutex mutex;
+    std::map<std::string, uint64_t> objects;
+    std::vector<std::string> deletes;
+    std::atomic<bool> fail_delete{false};
+    std::atomic<size_t> list_calls{0};
+    void Add(const std::string& name, uint64_t modified = 1) {
+        std::lock_guard lock(mutex);
+        objects[name] = modified;
+    }
+    bool Has(const std::string& name) {
+        std::lock_guard lock(mutex);
+        return objects.contains(name);
+    }
+    size_t DeleteCount() {
+        std::lock_guard lock(mutex);
+        return deletes.size();
+    }
+    tl::expected<void, ErrorCode> Put(const std::string& name,
+                                      std::span<const char>) override {
+        Add(name);
+        return {};
+    }
+    tl::expected<void, ErrorCode> PutV(const std::string& name, const iovec*,
+                                       int) override {
+        Add(name);
+        return {};
+    }
+    tl::expected<size_t, ErrorCode> Get(const std::string&, void*,
+                                        size_t) override {
+        return tl::make_unexpected(ErrorCode::NOT_SUPPORTED);
+    }
+    tl::expected<bool, ErrorCode> Exists(const std::string& name) override {
+        return Has(name);
+    }
+    tl::expected<void, ErrorCode> Delete(const std::string& name) override {
+        std::lock_guard lock(mutex);
+        deletes.push_back(name);
+        if (fail_delete) return tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
+        objects.erase(name);
+        return {};
+    }
+    tl::expected<std::vector<KeyInfo>, ErrorCode> ListKeys() override {
+        return tl::make_unexpected(ErrorCode::NOT_SUPPORTED);
+    }
+    bool SupportsGcListing() const override { return true; }
+    tl::expected<ObjectListPage, ErrorCode> ListPage(const std::string& prefix,
+                                                     const std::string& token,
+                                                     size_t limit) override {
+        ++list_calls;
+        std::lock_guard lock(mutex);
+        ObjectListPage page;
+        for (auto it = objects.upper_bound(token); it != objects.end(); ++it) {
+            if (!it->first.starts_with(prefix)) continue;
+            if (page.objects.size() == limit) {
+                page.next_token = page.objects.back().logical_key;
+                break;
+            }
+            page.objects.push_back({it->first, 64, it->second});
+        }
+        return page;
+    }
+    tl::expected<void, ErrorCode> Init() override { return {}; }
+    const char* GetName() const override { return "gc-test"; }
+};
+
+static bool WaitForObjectGc(const std::function<bool()>& done) {
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (!done()) {
+        if (std::chrono::steady_clock::now() >= deadline) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    return true;
+}
+
+// 准备已登记的有效对象和结果未知的退役对象。迟到的 PUT 可以在
+// 忘记记录后出现，第二条回收路径还需发现它，而有效对象必须可读。
+TEST_F(MasterServiceHATest,
+       ObjectGcReclaimsUnknownAndLatePutWithoutTouchingLiveObjects) {
+    auto config = MakeStrictHAConfig();
+    config.default_kv_lease_ttl = 0;
+    MasterService service(config);
+    MasterServiceTestPeer peer(service);
+    auto backend = std::make_shared<FakeBatchHaKvBackend>();
+    ASSERT_EQ(peer.SetBatchOpLogBackendForTesting(backend), ErrorCode::OK);
+    ObjectStorageConfig storage;
+    storage.enabled = true;
+    storage.target = {
+        "s3", "https://example.test", "bucket", "region", "prefix", true};
+    storage.max_pending_records = 1;
+    storage.unknown_upload_retention_ms = 20;
+    storage.cleanup_interval_ms = 2;
+    storage.cleanup_max_backoff_ms = 10;
+    storage.gc_scan_interval_ms = 5;
+    storage.gc_min_object_age_ms = 60000;
+    storage.maintenance_batch_size = 2;
+    auto& records = peer.EnableObjectRecordsForTesting(storage);
+    auto adapter = std::make_shared<GcObjectAdapter>();
+    ReplicateConfig placement;
+    placement.replica_num = 0;
+    placement.os_replica_num = 1;
+    const auto writer = generate_uuid();
+    auto pending =
+        service.PutStart(writer, "unknown", kDefaultTenant, 64, placement);
+    ASSERT_TRUE(pending);
+    const auto name =
+        pending->front().get_object_storage_descriptor().object_key;
+    adapter->Add(name);
+    ASSERT_TRUE(service.FinishObjectStorageUpload(
+        writer, name, ObjectUploadOutcome::UNKNOWN, kDefaultTenant));
+    EXPECT_EQ(peer.ObjectAdmissionForTesting(),
+              (std::pair<size_t, size_t>{0, 1}));
+    auto live = service.PutStart(writer, "live", kDefaultTenant, 64, placement);
+    ASSERT_TRUE(live);
+    const auto live_name =
+        live->front().get_object_storage_descriptor().object_key;
+    ASSERT_TRUE(service.PutEnd(
+        writer,
+        ObjectMeta{"live", std::nullopt, live->front().object_write_attempt},
+        kDefaultTenant, ReplicaType::ALL));
+    adapter->Add(live_name);
+    auto in_flight =
+        service.PutStart(writer, "in-flight", kDefaultTenant, 64, placement);
+    ASSERT_TRUE(in_flight);
+    const auto in_flight_name =
+        in_flight->front().get_object_storage_descriptor().object_key;
+    adapter->Add(in_flight_name);
+    const auto prefix = ObjectStorageGcPrefix(config.cluster_id);
+    const auto young = prefix + "young";
+    const auto no_date = prefix + "no-date";
+    const auto foreign = ObjectStorageGcPrefix("another-cluster") + "orphan";
+    const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                         std::chrono::system_clock::now().time_since_epoch())
+                         .count();
+    adapter->Add(young, now);
+    adapter->Add(no_date, 0);
+    adapter->Add(foreign);
+    adapter->Add("legacy-orphan");
+    service.MarkReadyForServing();
+    service.ActivateServing();
+    peer.StartObjectGcForTesting(adapter);
+    ASSERT_TRUE(
+        WaitForObjectGc([&] { return !records.FindObjectUpload(name); }));
+    EXPECT_FALSE(adapter->Has(name));
+    // 忘记旧登记后才到达的 PUT 由下一轮扫描发现。
+    // 桶里的时间戳足够早，无需真实等待完整的最小年龄。
+    adapter->Add(name);
+    ASSERT_TRUE(WaitForObjectGc([&] { return !adapter->Has(name); }));
+    peer.StopObjectGcForTesting();
+    EXPECT_TRUE(adapter->Has(live_name));
+    EXPECT_TRUE(adapter->Has(in_flight_name));
+    EXPECT_TRUE(adapter->Has(young));
+    EXPECT_TRUE(adapter->Has(no_date));
+    EXPECT_TRUE(adapter->Has(foreign));
+    EXPECT_TRUE(adapter->Has("legacy-orphan"));
+    EXPECT_GT(adapter->list_calls.load(), 1u);
+    StandbyMetadataStore replay;
+    OpLogApplier applier(&replay, config.cluster_id);
+    OpLogBatchStandbyReader reader(config.cluster_id, *backend, applier);
+    ASSERT_EQ(reader.PollOnce().error, ErrorCode::OK);
+    EXPECT_FALSE(replay.FindObjectUpload(name));
+    EXPECT_TRUE(replay.FindObjectUpload(live_name));
+}
+
+// 把失败 DELETE 留在队列中，重建服务后以恢复记录继续清理。
+// 验证新主能重新计算回收压力，并给其他到期记录安排工作。
+TEST_F(MasterServiceHATest,
+       ObjectGcBacklogSurvivesRestoreAndRecoversAfterDeleteFailure) {
+    auto config = MakeStrictHAConfig();
+    config.default_kv_lease_ttl = 0;
+    ObjectStorageConfig storage;
+    storage.enabled = true;
+    storage.target = {
+        "s3", "https://example.test", "bucket", "region", "prefix", true};
+    storage.max_pending_records = 1;
+    storage.max_gc_records = 2;
+    storage.cleanup_interval_ms = 5;
+    storage.cleanup_max_backoff_ms = 40;
+    storage.unknown_upload_retention_ms = 1;
+    ObjectReplicaSnapshot snapshot;
+    const auto writer = generate_uuid();
+    ReplicateConfig placement;
+    placement.replica_num = 0;
+    placement.os_replica_num = 1;
+    {
+        MasterService service(config);
+        MasterServiceTestPeer peer(service);
+        ASSERT_EQ(peer.SetBatchOpLogBackendForTesting(
+                      std::make_shared<FakeBatchHaKvBackend>()),
+                  ErrorCode::OK);
+        auto& records = peer.EnableObjectRecordsForTesting(storage);
+        for (const auto& key : {"one", "two"}) {
+            auto pending =
+                service.PutStart(writer, key, kDefaultTenant, 64, placement);
+            ASSERT_TRUE(pending);
+            ASSERT_TRUE(service.FinishObjectStorageUpload(
+                writer,
+                pending->front().get_object_storage_descriptor().object_key,
+                ObjectUploadOutcome::UNKNOWN, kDefaultTenant));
+        }
+        auto blocked =
+            service.PutStart(writer, "blocked", kDefaultTenant, 64, placement);
+        ASSERT_FALSE(blocked);
+        EXPECT_EQ(blocked.error(), ErrorCode::NO_AVAILABLE_HANDLE);
+        snapshot = records.SnapshotObjectReplicas();
+    }
+    MasterService service(config);
+    MasterServiceTestPeer peer(service);
+    ASSERT_EQ(peer.SetBatchOpLogBackendForTesting(
+                  std::make_shared<FakeBatchHaKvBackend>()),
+              ErrorCode::OK);
+    auto& records = peer.EnableObjectRecordsForTesting(storage);
+    ASSERT_TRUE(service.RestoreFromStandbySnapshot({}, 0, {}, {}, snapshot));
+    EXPECT_EQ(peer.ObjectAdmissionForTesting(),
+              (std::pair<size_t, size_t>{0, 2}));
+    auto adapter = std::make_shared<GcObjectAdapter>();
+    adapter->fail_delete = true;
+    service.ActivateServing();
+    peer.StartObjectGcForTesting(adapter);
+    ASSERT_TRUE(WaitForObjectGc([&] { return adapter->DeleteCount() >= 2; }));
+    EXPECT_EQ(records.ObjectUploadCount(), 2u);
+    const auto deadline =
+        peer.ObjectCleanupDeadline(snapshot.records.front().object.object_key);
+    EXPECT_GT(deadline, std::chrono::steady_clock::now());
+    adapter->fail_delete = false;
+    ASSERT_TRUE(
+        WaitForObjectGc([&] { return records.ObjectUploadCount() == 0; }));
+    EXPECT_TRUE(
+        service.PutStart(writer, "unblocked", kDefaultTenant, 64, placement));
+    peer.StopObjectGcForTesting();
+}
+
+// 即使 LIST 返回符合年龄的对象，也要处于服务态且能写入带任期保护的日志，
+// 测试检查这两道前置条件未通过时不会发实际 DELETE。
+TEST_F(MasterServiceHATest, ObjectOrphanGcRequiresServingAndFencedDurability) {
+    auto config = MakeStrictHAConfig();
+    MasterService service(config);
+    MasterServiceTestPeer peer(service);
+    auto backend = std::make_shared<FailingBatchHaKvBackend>();
+    ASSERT_EQ(peer.SetBatchOpLogBackendForTesting(backend), ErrorCode::OK);
+    ObjectStorageConfig storage;
+    storage.enabled = true;
+    storage.target = {
+        "s3", "https://example.test", "bucket", "region", "prefix", true};
+    peer.EnableObjectRecordsForTesting(storage);
+    auto adapter = std::make_shared<GcObjectAdapter>();
+    const auto name = ObjectStorageGcPrefix(config.cluster_id) + "orphan";
+    adapter->Add(name);
+    peer.SweepObjectOrphansForTesting(adapter);
+    EXPECT_EQ(adapter->list_calls.load(), 0u);
+    service.MarkReadyForServing();
+    service.ActivateServing();
+    backend->SetTxnError(ErrorCode::ETCD_TRANSACTION_FAIL);
+    peer.SweepObjectOrphansForTesting(adapter);
+    EXPECT_TRUE(adapter->Has(name));
+    EXPECT_EQ(adapter->DeleteCount(), 0u);
+}
+
+// 连续切换不同 TTL 的主节点。即使上一任时钟滞后，
+// 先前给出的更长保护也要留在记录中以供下一任恢复。
+TEST_F(MasterServiceHATest, ObjectRetirementHonorsLeasesFromEarlierLeaders) {
+    ObjectStorageConfig storage;
+    storage.enabled = true;
+    storage.target = {
+        "s3", "https://example.test", "bucket", "region", "prefix", true};
+    ObjectReplicaSnapshot snapshot;
+    std::vector<StandbyObjectEntry> objects;
+    const auto writer = generate_uuid();
+    std::string name;
+    uint64_t retirement_deadline = 0;
+    // 中间一任主节点要先持久化更长的租约，再对外提供读取。
+    for (const uint64_t ttl : {1000, 60000, 100, 120000}) {
+        auto config = MakeStrictHAConfig();
+        config.default_kv_lease_ttl = ttl;
+        MasterService service(config);
+        MasterServiceTestPeer peer(service);
+        ASSERT_EQ(peer.SetBatchOpLogBackendForTesting(
+                      std::make_shared<FakeBatchHaKvBackend>()),
+                  ErrorCode::OK);
+        auto& records = peer.EnableObjectRecordsForTesting(storage);
+        const auto takeover = std::chrono::steady_clock::now();
+        if (retirement_deadline) {
+            // 模拟上一任主节点的时钟远落后于当前节点。
+            retirement_deadline = 1;
+            snapshot.records.front().not_before_ms = retirement_deadline;
+        }
+        ASSERT_TRUE(
+            service.RestoreFromStandbySnapshot(objects, 0, {}, {}, snapshot));
+        if (retirement_deadline) {
+            auto retired = records.FindObjectUpload(name);
+            ASSERT_TRUE(retired);
+            EXPECT_EQ(retired->not_before_ms, retirement_deadline);
+            EXPECT_GE(peer.ObjectCleanupDeadline(name),
+                      takeover + std::chrono::milliseconds(60000));
+            continue;
+        }
+        if (objects.empty()) {
+            ReplicateConfig placement;
+            placement.replica_num = 0;
+            placement.os_replica_num = 1;
+            auto targets = service.PutStart(writer, "leased", kDefaultTenant,
+                                            64, placement);
+            ASSERT_TRUE(targets);
+            ASSERT_EQ(targets->size(), 1u);
+            const auto& target = targets->front();
+            name = target.get_object_storage_descriptor().object_key;
+            ASSERT_TRUE(
+                service.PutEnd(writer,
+                               ObjectMeta{"leased", std::nullopt,
+                                          ObjectWriteAttempt{target.id, name}},
+                               kDefaultTenant, ReplicaType::ALL));
+        }
+        auto readable = service.GetReplicaList("leased", kDefaultTenant);
+        ASSERT_TRUE(readable);
+        if (ttl == 100) {
+            const auto now =
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::system_clock::now().time_since_epoch())
+                    .count();
+            ASSERT_TRUE(service.Remove("leased", kDefaultTenant, true));
+            auto retired = records.FindObjectUpload(name);
+            ASSERT_TRUE(retired);
+            EXPECT_EQ(retired->phase, ObjectUploadPhase::RETIRED);
+            EXPECT_GE(retired->not_before_ms,
+                      static_cast<uint64_t>(now) + 60000);
+            retirement_deadline = retired->not_before_ms;
+            snapshot = records.SnapshotObjectReplicas();
+            objects.clear();
+        } else {
+            auto decoded = struct_pack::deserialize<ObjectReplicaSnapshot>(
+                struct_pack::serialize(records.SnapshotObjectReplicas()));
+            ASSERT_TRUE(decoded);
+            snapshot = std::move(*decoded);
+            auto metadata = records.GetMetadata("default", "leased");
+            ASSERT_TRUE(metadata);
+            objects = {{"default", "leased", *metadata}};
+            ASSERT_EQ(snapshot.records.size(), 1u);
+            EXPECT_EQ(snapshot.records.front().read_lease_ttl_ms.value_or(0),
+                      ttl);
+        }
     }
 }
 

@@ -32,6 +32,19 @@ struct RpcNameTraits<&store::GatherReadDirectory::Resolve> {
 };
 
 template <>
+struct RpcNameTraits<&WrappedMasterService::GetObjectStorageConfig> {
+    static constexpr const char* value = "GetObjectStorageConfig";
+};
+template <>
+struct RpcNameTraits<&WrappedMasterService::FinishObjectStorageUpload> {
+    static constexpr const char* value = "FinishObjectStorageUpload";
+};
+template <>
+struct RpcNameTraits<&WrappedMasterService::RevokeObjectStorageWrite> {
+    static constexpr const char* value = "RevokeObjectStorageWrite";
+};
+
+template <>
 struct RpcNameTraits<&WrappedMasterService::ExistKey> {
     static constexpr const char* value = "ExistKey";
 };
@@ -834,6 +847,26 @@ MasterClient::BatchGetReplicaListReadOnly(
                                                  object_keys, tenant_id);
     timer.LogResponse("result=", result.size(), " operations");
     return result;
+}
+
+// 首个对象请求通过当前 Master 取得目标配置。失败按原 RPC 错误向上传递，
+// 调用者不会使用未经确认的命名空间。
+tl::expected<ObjectStorageConfig, ErrorCode>
+MasterClient::GetObjectStorageConfig() {
+    return invoke_rpc<&WrappedMasterService::GetObjectStorageConfig,
+                      ObjectStorageConfig>();
+}
+// 补报携带物理对象名和上传结果，RPC 重试不会发远端 PUT。
+// 撤销则把完整尝试身份交给 Master 验证。
+tl::expected<void, ErrorCode> MasterClient::FinishObjectStorageUpload(
+    const std::string& name, ObjectUploadOutcome outcome) {
+    return invoke_rpc<&WrappedMasterService::FinishObjectStorageUpload, void>(
+        client_id_, name, outcome, tenant_id_.value());
+}
+tl::expected<void, ErrorCode> MasterClient::RevokeObjectStorageWrite(
+    const std::string& key, const ObjectWriteAttempt& attempt) {
+    return invoke_rpc<&WrappedMasterService::RevokeObjectStorageWrite, void>(
+        client_id_, key, attempt, tenant_id_.value());
 }
 
 tl::expected<std::vector<Replica::Descriptor>, ErrorCode>

@@ -120,6 +120,8 @@ set(MOONCAKE_STORE_CLIENT_SOURCES
     common/mmap_buffer.cpp
     client_service.cpp
     gather_read.cpp
+    # 对象直读写与状态补报都编进客户端库，供 C++、Python 和范围读入口共用。
+    client_object_storage.cpp
     client_metric.cpp
     master_client.cpp
     storage_backend.cpp

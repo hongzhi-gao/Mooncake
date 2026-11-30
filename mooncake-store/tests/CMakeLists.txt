@@ -480,6 +480,9 @@ add_store_test(bucket_backend_config_test bucket_backend_config_test.cpp)
 add_store_test(offset_allocator_backend_config_test
                offset_allocator_backend_config_test.cpp)
 add_store_test(client_storage_backend_test client_storage_backend_test.cpp)
+# 将对象客户端的上传和完成通知测试接进普通 Store 测试集。
+# 测试可以用可控的传输后端，不需要外部桶。
+add_store_test(client_object_storage_test client_object_storage_test.cpp)
 add_store_test(object_storage_adapter_test object_storage_adapter_test.cpp)
 add_store_test(object_storage_backend_test object_storage_backend_test.cpp)
 add_store_test(kvcs_object_storage_adapter_test

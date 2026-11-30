@@ -96,6 +96,14 @@ inline RpcClientPool::PoolConfig MakeMasterRpcClientPoolConfig(
  */
 class MasterClient {
    public:
+    // 这三个 RPC 分别读取连接目标、汇报上传事实、撤销精确尝试。
+    // 它们经由 Master 客户端走原有发现与转发机制。
+    tl::expected<ObjectStorageConfig, ErrorCode> GetObjectStorageConfig();
+    tl::expected<void, ErrorCode> FinishObjectStorageUpload(
+        const std::string&, ObjectUploadOutcome);
+    tl::expected<void, ErrorCode> RevokeObjectStorageWrite(
+        const std::string&, const ObjectWriteAttempt&);
+
     MasterClient(const UUID& client_id, MasterClientMetric* metrics = nullptr,
                  std::string tenant_id = "default")
         : client_accessor_(GetStoreRpcClientIoContextPool(),

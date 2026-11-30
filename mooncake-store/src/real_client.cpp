@@ -564,7 +564,9 @@ inline const Replica::Descriptor *SelectSessionReplica(
 
     for (const auto &replica : replicas) {
         if (replica.status == ReplicaStatus::COMPLETE &&
-            replica.is_dfs_replica()) {
+            // 会话选出对象份后固定其描述符。例如之后对同键执行覆盖，
+            // 这一会话仍使用原物理名和原来的到期时间。
+            (replica.is_dfs_replica() || replica.is_object_storage_replica())) {
             return &replica;
         }
     }
@@ -5076,6 +5078,20 @@ tl::expected<int64_t, ErrorCode> RealClient::execute_ranged_read(
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
     }
 
+    // 对象范围读直接把目标缓冲封成一个切片，调用按物理对象名读取的路径。
+    // 无需另从写入客户端拉取完整对象。
+    if (replica.is_object_storage_replica()) {
+        std::vector<Slice> slices{
+            {static_cast<char *>(buffer) + dst_offset, size}};
+        auto filtered =
+            FilterQueryResult(query_result, replica, verify_checksum);
+        auto read = src_offset == 0 && size == total_size
+                        ? client_->Get(key, filtered, slices)
+                        : client_->Get(key, filtered, slices, src_offset);
+        if (!read) return tl::unexpected(read.error());
+        return static_cast<int64_t>(size);
+    }
+
     if (src_offset == 0 && size == total_size) {
         // LOCAL_DISK full-object read: destination buffer is passed
         // directly to SSD RPC (same pattern as single-buffer batch_get_into;
@@ -7139,8 +7155,8 @@ RealClient::batch_get_into_internal(
             results[i] = static_cast<int64_t>(total_size);
             continue;
         }
-        // MEMORY / NOF: RDMA directly to user buffer. DFS into host memory:
-        // the fs adapter reads directly to user buffer.
+        // 内存、NoF、对象存储和直读 DFS 都可用调用者给出的目标切片。
+        // 这些路径在这里按原缓冲范围组装传输。
         std::vector<Slice> key_slices;
         allocateSlices(key_slices, replica, buffers[i]);
         valid_operations.push_back(
@@ -7688,6 +7704,10 @@ RealClient::classify_session_range_read_requests(
     for (auto &request : requests) {
         if (request.selected_replica.is_memory_replica()) {
             read_plan.memory_requests.push_back(std::move(request));
+        // 会话计划中的对象读单独排序执行，但请求内保留调用者的结果位置，
+        // 从而能把失败或部分读取准确归还给原条目。
+        } else if (request.selected_replica.is_object_storage_replica()) {
+            read_plan.object_requests.push_back(std::move(request));
         } else if (request.selected_replica.is_dfs_replica()) {
             read_plan.dfs_requests.push_back(std::move(request));
         } else if (request.selected_replica.is_local_disk_replica()) {
@@ -7700,6 +7720,40 @@ RealClient::classify_session_range_read_requests(
         }
     }
     return read_plan;
+}
+
+// 在远端调用前检查租约能否使用，结束后再看是否过期。
+// 例如 PUT 覆盖期间，旧会话仍可读 obj-A，期限到了则按过期处理。
+void RealClient::execute_session_object_range_reads(
+    const std::vector<SessionRangeReadRequest> &requests,
+    std::vector<int> &results) {
+    for (const auto &request : requests) {
+        ErrorCode error = ErrorCode::OK;
+        auto filtered = FilterQueryResult(request.cached_query_result,
+                                          request.selected_replica, false);
+        for (size_t i = 0; i < request.range_sizes.size(); ++i) {
+            if (invalidate_expired_get_session(request, results)) {
+                error = ErrorCode::LEASE_EXPIRED;
+                break;
+            }
+            std::vector<Slice> slices{
+                {request.destination_buffers[i], request.range_sizes[i]}};
+            auto read = client_->Get(request.object_key, filtered, slices,
+                                     request.source_offsets[i]);
+            if (!read) {
+                error = read.error();
+                break;
+            }
+        }
+        std::lock_guard<std::mutex> lock(session_mutex_);
+        if (error != ErrorCode::OK)
+            results[request.result_index] = toInt(error);
+        else if (std::chrono::steady_clock::now() >= request.lease_deadline)
+            mark_get_session_lease_expired_locked(request, results);
+        else
+            results[request.result_index] =
+                static_cast<int>(request.transferred_bytes);
+    }
 }
 
 void RealClient::execute_session_memory_range_reads(
@@ -7720,7 +7774,11 @@ void RealClient::execute_session_memory_range_reads(
     destination_slices.reserve(requests.size());
     source_offsets.reserve(requests.size());
     if (select_by_destination) query_results.reserve(requests.size());
+    // 内存范围读按最早租约期限安排提交。批次中某个描述符先到期时，
+    // 重新排除它，其他目标仍按各自剩余期限继续。
+    auto earliest_deadline = requests.front().lease_deadline;
     for (const auto &request : requests) {
+        earliest_deadline = std::min(earliest_deadline, request.lease_deadline);
         std::vector<Slice> request_slices;
         std::vector<uint64_t> request_offsets;
         request_slices.reserve(request.destination_buffers.size());
@@ -7740,12 +7798,30 @@ void RealClient::execute_session_memory_range_reads(
         source_offsets.push_back(std::move(request_offsets));
     }
 
+    // 从散拷提交中排除已过期的描述符，
+    // 同时保留每条请求的结果位置。
+    const auto submit_time = std::chrono::steady_clock::now();
+    if (submit_time >= earliest_deadline) {
+        size_t expired = 0;
+        std::lock_guard<std::mutex> lock(session_mutex_);
+        for (size_t i = 0; i < requests.size(); ++i) {
+            if (submit_time < requests[i].lease_deadline) continue;
+            mark_get_session_lease_expired_locked(requests[i], results);
+            destination_slices[i].clear();
+            source_offsets[i].clear();
+            ++expired;
+        }
+        if (expired == requests.size()) return;
+    }
     auto transfer_results = client_->BatchTransferReadRanges(
         replicas, destination_slices, source_offsets,
         TransferIntent::kUnspecified, query_results);
     if (!SessionBackendResultCountMatches(
             "Session memory range", requests.size(), transfer_results.size())) {
         for (const auto &request : requests) {
+            if (results[request.result_index] ==
+                toInt(ErrorCode::LEASE_EXPIRED))
+                continue;
             results[request.result_index] =
                 static_cast<int>(toInt(ErrorCode::INTERNAL_ERROR));
         }
@@ -7757,6 +7833,7 @@ void RealClient::execute_session_memory_range_reads(
     for (size_t request_index = 0; request_index < requests.size();
          ++request_index) {
         const auto &request = requests[request_index];
+        if (destination_slices[request_index].empty()) continue;
         if (!transfer_results[request_index]) {
             results[request.result_index] = static_cast<int>(
                 toInt(transfer_results[request_index].error()));
@@ -8245,7 +8322,12 @@ void RealClient::mark_get_session_lease_expired_locked(
     const SessionRangeReadRequest &request, std::vector<int> &results) {
     results[request.result_index] =
         static_cast<int>(toInt(ErrorCode::LEASE_EXPIRED));
-    get_sessions_.erase(request.object_key);
+    auto current = get_sessions_.find(request.object_key);
+    if (current != get_sessions_.end() &&
+        // 只有当前保存的会话期限仍等于请求看到的值时，才移除过期会话。
+        // 例如别的线程已经续租，旧读请求不能误删新租约。
+        current->second.lease_timeout == request.lease_deadline)
+        get_sessions_.erase(current);
 }
 
 void RealClient::fail_file_backed_requests_for_key(
@@ -8276,6 +8358,7 @@ std::vector<int> RealClient::batch_get_into_multi_buffer_ranges(
         classify_session_range_read_requests(std::move(requests), results);
 
     execute_session_memory_range_reads(read_plan.memory_requests, results);
+    execute_session_object_range_reads(read_plan.object_requests, results);
     execute_session_dfs_range_reads(read_plan.dfs_requests, results);
     execute_session_local_disk_range_reads(read_plan.local_disk_requests,
                                            results);
@@ -8332,7 +8415,9 @@ std::vector<int> RealClient::batch_put_session_start(
     // Ranged session writes never reach DFS and session end finalizes MEMORY
     // only, so a DFS reservation would stay PROCESSING until the put-start
     // discard timeout while the object looks complete.
-    if (config.dfs_replica_num > 0) {
+    // 写会话只完成内存份，因此拒绝 DFS 和对象份的配置。
+    // 否则会收到一组该会话无法正常提交的副本。
+    if (config.dfs_replica_num > 0 || config.os_replica_num > 0) {
         LOG(ERROR) << "batch_put_session_start rejects DFS configs: "
                    << "session path never writes DFS "
                    << "(dfs_replica_num=" << config.dfs_replica_num
@@ -8377,6 +8462,9 @@ std::vector<int> RealClient::batch_put_session_start(
     auto start_responses =
         client_->StartBatchPutForSizes(start_keys, start_sizes, start_config);
     std::vector<std::string> keys_to_revoke;
+    // 请求虽仅用内存，也可能继承对象尝试身份。
+    // 这里先收集需要精确撤销的项目，稍后按 token 撤销其分配。
+    std::vector<std::pair<size_t, ObjectWriteAttempt>> exact_revocations;
     std::vector<std::string> hot_keys_to_remove;
     {
         std::lock_guard<std::mutex> lock(session_mutex_);
@@ -8388,6 +8476,20 @@ std::vector<int> RealClient::batch_put_session_start(
                 continue;
             }
             auto replicas = std::move(start_responses[j].value());
+            auto tracked = std::find_if(
+                replicas.begin(), replicas.end(), [](const auto &replica) {
+                    return replica.object_write_attempt.has_value();
+                });
+            if (tracked != replicas.end()) {
+                // 写会话只结束内存份，无法参与对象替换的原子提交。
+                // 如果分配到了这类尝试，就按精确身份撤销，
+                // 避免留下一个无法正常结束的会话。
+                exact_revocations.emplace_back(
+                    i, tracked->object_write_attempt.value());
+                hot_keys_to_remove.push_back(keys[i]);
+                results[i] = toInt(ErrorCode::INVALID_PARAMS);
+                continue;
+            }
             bool has_memory_replica = false;
             for (const auto &replica : replicas) {
                 if (replica.is_memory_replica()) {
@@ -8414,6 +8516,17 @@ std::vector<int> RealClient::batch_put_session_start(
     }
     if (!keys_to_revoke.empty()) {
         (void)client_->BatchPutRevoke(keys_to_revoke);
+    }
+    // 会话不接管这种对象感知替换，必须按客户端拿到的身份释放分配。
+    // 如果旧对象已经被回收，精确身份仍能让 Master 完成撤销。
+    for (const auto &[index, attempt] : exact_revocations) {
+        auto revoked = client_->RevokeObjectStorageWrite(keys[index], attempt);
+        if (!revoked && revoked.error() != ErrorCode::OBJECT_NOT_FOUND) {
+            LOG(ERROR)
+                << "Cannot revoke unsupported tracked write session: key="
+                << keys[index] << ", error=" << toString(revoked.error());
+            results[index] = toInt(revoked.error());
+        }
     }
     return results;
 }
@@ -8900,6 +9013,11 @@ RealClient::batch_get_into_multi_buffers_internal(
         const auto replica = *best_replica;
         uint64_t total_size = calculate_total_size(replica);
         const auto &sizes = all_sizes[i];
+        const auto &buffers = all_buffers[i];
+        if (buffers.size() != sizes.size()) {
+            results.emplace_back(tl::unexpected(ErrorCode::INVALID_PARAMS));
+            continue;
+        }
         uint64_t dst_total_size = 0;
         for (auto &size : sizes) {
             dst_total_size += size;
@@ -8912,10 +9030,10 @@ RealClient::batch_get_into_multi_buffers_internal(
             continue;
         }
         // Create slices for this key's buffer
-        const auto &buffers = all_buffers[i];
         std::vector<Slice> key_slices;
         key_slices.reserve(buffers.size());
         if (replica.is_memory_replica() || replica.is_nof_replica() ||
+            replica.is_object_storage_replica() ||
             (replica.is_dfs_replica() &&
              can_use_direct_dfs_read(replica, buffers))) {
             // MEMORY / NOF: RDMA directly to the user buffers. DFS into host
@@ -8972,7 +9090,9 @@ RealClient::batch_get_into_multi_buffers_internal(
         return results;
     }
 
-    // ---- Memory/NOF replica: existing BatchGet path ----
+    // 同一个键出现多次时先进行一次实际读取，再把数据拷到同键的其余目标。
+    // 这样多个调用者目标长度不同也能分别检验，不必重复发远端 GET。
+    // 先读到每个键的首个目标，再向重复键的其它缓冲拷贝。
     if (!valid_operations.empty()) {
         std::vector<std::string> batch_keys;
         std::vector<QueryResult> batch_query_results;

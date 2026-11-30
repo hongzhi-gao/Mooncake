@@ -5,6 +5,7 @@
 #include <condition_variable>
 #include <functional>
 #include <memory>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <span>
@@ -34,6 +35,7 @@ namespace mooncake {
 
 class PutOperation;
 class DistributedStorageBackend;
+class ObjectStorageBackend;
 
 std::optional<size_t> GetTransportRegistrationLimit(
     const std::string& protocol);
@@ -975,6 +977,11 @@ class Client {
         const std::vector<std::string>& keys,
         ReplicaType replica_type = ReplicaType::ALL);
 
+    // 精确撤销接收完整尝试身份。例如取消一个内存替换会带其 token，
+    // 既能释放分配，也不会误撤销同键后续写入。
+    tl::expected<void, ErrorCode> RevokeObjectStorageWrite(
+        const std::string& key, const ObjectWriteAttempt& attempt);
+
     // What the dangling-replica probe established for one key. The Put path
     // retries only on kEvicted; the batch-get path also retries on kPresent,
     // because a batch read dies wholesale and a healthy key swept in by a
@@ -1031,6 +1038,7 @@ class Client {
                                     uint64_t quota_bytes = 0);
 
    private:
+    friend class ClientObjectStorageTestPeer;
     /**
      * @brief Internal helper functions for initialization and data transfer
      */
@@ -1059,6 +1067,29 @@ class Client {
         const Replica::Descriptor& replica_descriptor,
         std::vector<Slice>& slices, TransferRequest::OpCode op_code,
         TransferIntent intent = TransferIntent::kUnspecified);
+    // 首次进行对象 I/O 时，找当前 Master 核对描述符所属目标。
+    tl::expected<std::shared_ptr<ObjectStorageBackend>, ErrorCode>
+    GetObjectStorageBackend(const std::string& namespace_id);
+    ErrorCode WriteObjectStorageReplica(const Replica::Descriptor&,
+                                        const std::vector<Slice>&);
+    ErrorCode ReadObjectStorageReplica(const Replica::Descriptor&,
+                                       const std::vector<Slice>&, uint64_t);
+    void SubmitObjectStorageWrites(std::vector<PutOperation>&);
+    void PollObjectStorage();
+    void ReportObjectStorageUpload(const std::string&, ObjectUploadOutcome);
+    void QueueObjectStorageCompletions(const std::vector<Replica::Descriptor>&);
+    // 目标配置与后端一起受锁保护。拿到 shared_ptr 的 I/O 可以继续执行，
+    // 即使另一个线程正在为新的命名空间更新时间与连接配置。
+    // 目标命名空间及其后端一起更新；进行中的 I/O 各自持有后端。
+    std::mutex object_storage_init_mutex_;
+    bool object_storage_config_current_{false};
+    std::shared_ptr<ObjectStorageBackend> object_storage_backend_;
+    std::string object_storage_namespace_;
+    std::mutex object_storage_completions_mutex_;
+    // 待补报状态按物理名排队，轮询线程保存上次位置。重复结果不会变成第二次上传。
+    std::map<std::string, ObjectUploadOutcome> object_storage_completions_;
+    std::string last_polled_object_;  // 只由任务轮询线程读写。
+
     ErrorCode TransferData(
         const Replica::Descriptor& replica_descriptor,
         std::vector<Slice>& slices, TransferRequest::OpCode op_code,

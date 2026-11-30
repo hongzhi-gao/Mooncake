@@ -1431,6 +1431,9 @@ class RealClient : public PyClient {
 
     struct SessionRangeReadPlan {
         std::vector<SessionRangeReadRequest> memory_requests;
+        // 会话范围读按介质拆分。对象份直接按描述符发 GET，但仍使用同一份
+        // 会话租约检查与原有结果下标。
+        std::vector<SessionRangeReadRequest> object_requests;
         std::vector<SessionRangeReadRequest> dfs_requests;
         std::vector<SessionRangeReadRequest> local_disk_requests;
         std::vector<SessionRangeReadRequest> disk_requests;
@@ -1462,6 +1465,10 @@ class RealClient : public PyClient {
     SessionRangeReadPlan classify_session_range_read_requests(
         std::vector<SessionRangeReadRequest> requests,
         std::vector<int> &results);
+
+    // 对象范围读取会向调用者指定的切片写数据，成功前再次核对完成时间仍处于租约内。
+    void execute_session_object_range_reads(
+        const std::vector<SessionRangeReadRequest> &, std::vector<int> &);
 
     void execute_session_memory_range_reads(
         const std::vector<SessionRangeReadRequest> &requests,

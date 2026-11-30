@@ -188,6 +188,10 @@ uint64_t calculate_total_size(const Replica::Descriptor& replica) {
         total_length = disk_descriptor.object_size;
     } else if (replica.is_local_disk_replica()) {
         total_length = replica.get_local_disk_descriptor().object_size;
+    // 为对象描述符计算读取长度时直接使用对象总字节数，
+    // 无需查询原写入方的传输端点。
+    } else if (replica.is_object_storage_replica()) {
+        total_length = replica.get_object_storage_descriptor().object_size;
     } else if (replica.is_dfs_replica()) {
         total_length = replica.get_dfs_descriptor().object_size;
     } else if (replica.is_nof_replica()) {
@@ -213,6 +217,10 @@ int allocateSlices(std::vector<Slice>& slices,
     } else if (replica.is_local_disk_replica()) {
         slices.emplace_back(
             Slice{buffer_ptr, replica.get_local_disk_descriptor().object_size});
+    // 传给对象 GET 的切片要指向调用者的目标缓冲，并沿用描述符的长度。
+    } else if (replica.is_object_storage_replica()) {
+        slices.emplace_back(Slice{
+            buffer_ptr, replica.get_object_storage_descriptor().object_size});
     } else if (replica.is_dfs_replica()) {
         slices.emplace_back(
             Slice{buffer_ptr, replica.get_dfs_descriptor().object_size});

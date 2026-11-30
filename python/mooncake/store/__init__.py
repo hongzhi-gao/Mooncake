@@ -18,6 +18,8 @@ _CPP_EXPORTS = frozenset(
         "ReplicaStatus",
         "MemoryDescriptor",
         "DiskDescriptor",
+        # 将对象描述符纳入公开门面，调用者可以通过现有 Python 导入入口查看对象副本。
+        "ObjectStorageDescriptor",
         "ReplicaDescriptor",
         "Descriptor",
         "TaskType",

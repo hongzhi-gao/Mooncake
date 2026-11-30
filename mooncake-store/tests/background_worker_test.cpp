@@ -65,4 +65,65 @@ TEST(BackgroundWorkerTest, ScheduleIsIgnoredWhileStopped) {
     EXPECT_EQ(callback_count, 0);
 }
 
+// 先安排未来唤醒，再插入更早的任务，用通知与执行次数确认等待被提前。
+TEST(BackgroundWorkerTest, EarlierScheduleInterruptsTimedWait) {
+    std::mutex mutex;
+    std::condition_variable cv;
+    size_t callbacks = 0;
+    BackgroundWorker worker([&] {
+        std::lock_guard lock(mutex);
+        ++callbacks;
+        cv.notify_all();
+    });
+    worker.Start();
+    worker.ScheduleAt(BackgroundWorker::Clock::now() + std::chrono::hours(1));
+    worker.Schedule();
+    {
+        std::unique_lock lock(mutex);
+        EXPECT_TRUE(cv.wait_for(lock, std::chrono::seconds(1),
+                                [&] { return callbacks == 1; }));
+    }
+    worker.Stop();
+    EXPECT_EQ(callbacks, 1);
+}
+
+// 验证回调可以自己安排下一次工作，覆盖回收一页后接着扫下一页的路径。
+TEST(BackgroundWorkerTest, CallbackCanScheduleItsNextDeadline) {
+    std::mutex mutex;
+    std::condition_variable cv;
+    size_t callbacks = 0;
+    auto next = BackgroundWorker::Clock::time_point::max();
+    auto observed = BackgroundWorker::Clock::time_point::min();
+    BackgroundWorker worker([&] {
+        std::lock_guard lock(mutex);
+        if (++callbacks == 1) {
+            next =
+                BackgroundWorker::Clock::now() + std::chrono::milliseconds(1);
+            worker.ScheduleAt(next);
+        } else {
+            observed = BackgroundWorker::Clock::now();
+            cv.notify_all();
+        }
+    });
+    worker.Start();
+    worker.Schedule();
+    {
+        std::unique_lock lock(mutex);
+        EXPECT_TRUE(cv.wait_for(lock, std::chrono::seconds(1),
+                                [&] { return callbacks == 2; }));
+    }
+    worker.Stop();
+    EXPECT_GE(observed, next);
+}
+
+// 停止应取消还未到期的任务。这样换主或析构后，旧 worker 不会再醒来操作对象。
+TEST(BackgroundWorkerTest, StopCancelsFutureWakeup) {
+    bool called = false;
+    BackgroundWorker worker([&] { called = true; });
+    worker.Start();
+    worker.ScheduleAt(BackgroundWorker::Clock::now() + std::chrono::hours(1));
+    worker.Stop();
+    EXPECT_FALSE(called);
+}
+
 }  // namespace mooncake::test

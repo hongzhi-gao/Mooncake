@@ -6910,6 +6910,9 @@ def _call_write_with_optional_config(fn: Any, *args: Any, config: Any = None) ->
 _WRITE_CONFIG_COPY_FIELDS = (
     "data_type",
     "dfs_replica_num",
+    # 按物理键展开分组请求时要复制对象副本份数。
+    # 这样设置 os_replica_num=1 的逻辑值拆成多个物理键后，各键仍请求对象份。
+    "os_replica_num",
     "group_ids",
     "session_ids",
     "preferred_hca_names",

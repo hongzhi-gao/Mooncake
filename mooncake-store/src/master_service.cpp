@@ -476,6 +476,9 @@ MasterService::MasterService(const MasterServiceConfig& config)
               ClearInvalidHandles();
           }
       }),
+      // 构造时绑定对象维护回调。实际启动由对象登记初始化成功决定，
+      // 关闭时会停止该 worker，等待已经执行的回调退出。
+      object_storage_worker_([this] { MaintainObjectStorage(); }),
       kvcs_capacity_refresh_worker_([this] { RefreshKvcsDfsUsage(); }),
       enable_async_segment_cleanup_(!config.enable_ha && !config.enable_cxl),
       default_kv_lease_ttl_(config.default_kv_lease_ttl),
@@ -756,6 +759,12 @@ MasterService::MasterService(const MasterServiceConfig& config)
     client_sessions_.Start();
     VLOG(1) << "action=start_client_session_plane";
     if (dfs_kvcs_capacity_provider_) kvcs_capacity_refresh_worker_.Start();
+    // 对象适配器和登记存在时才启动 worker；具体业务仍会检查服务状态，
+    // 避免尚在恢复的候选主节点删除对象。
+    if (object_uploads_) {
+        object_storage_worker_.Start();
+        object_storage_worker_.Schedule();
+    }
 
     eviction_running_ = true;
     eviction_thread_ = std::thread(&MasterService::EvictionThreadFunc, this);
@@ -970,6 +979,7 @@ MasterService::~MasterService() {
     drain_job_deadline_scheduler_.Stop();
     graceful_unmount_scheduler_.Stop();
     replica_cleanup_worker_.Stop();
+    object_storage_worker_.Stop();
     kvcs_capacity_refresh_worker_.Stop();
 #ifdef USE_NOF
     nof_heartbeat_running_ = false;
@@ -3746,6 +3756,9 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyState(
     lifecycle_state_.store(result.has_value() ? RestoreLifecycleState::kReady
                                               : RestoreLifecycleState::kFailed,
                            std::memory_order_release);
+    // 恢复成功后立即唤醒 worker，让从快照或备库重建的期限开始推进，
+    // 不必等第一笔新写入来触发维护。
+    if (result && object_uploads_) object_storage_worker_.Schedule();
     LOG(INFO) << "Restore lifecycle -> "
               << RestoreLifecycleStateToString(lifecycle_state_.load());
     return result;
