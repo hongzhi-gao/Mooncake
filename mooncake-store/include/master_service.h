@@ -1625,6 +1625,7 @@ class MasterService {
     DeadlineScheduler<GracefulUnmountDeadlineRecord>
         graceful_unmount_scheduler_;
     BackgroundWorker replica_cleanup_worker_;
+    BackgroundWorker object_storage_worker_;
     BackgroundWorker kvcs_capacity_refresh_worker_;
     const bool enable_async_segment_cleanup_;
 
@@ -2400,13 +2401,19 @@ class MasterService {
         object_pending_deadlines_;
     uint64_t object_work_generation_{0};
     std::set<std::pair<uint64_t, std::string>> object_gc_records_;
+    BackgroundWorker::Clock::time_point object_gc_scan_at_{};
+    std::string object_gc_scan_token_;
+    void SweepObjectStorageOrphans();
+    bool CanForgetUncertainObject(const ObjectUploadRecord&) const;
     void UpdateObjectGcMetricsLocked();
     std::set<std::pair<BackgroundWorker::Clock::time_point, std::string>>
         object_work_;
     void SetObjectWorkLocked(
         const std::string&, std::optional<BackgroundWorker::Clock::time_point>,
         BackgroundWorker::Clock::time_point lease_deadline = {});
+    void ScheduleObjectWorkLocked();
     void InitObjectStorage(const MasterServiceConfig&);
+    void MaintainObjectStorage();
     tl::expected<void, ErrorCode> RestoreObjectStorageLocked(
         const StandbyMetadataStore* source,
         const ObjectReplicaSnapshot* snapshot, size_t chunk_size);

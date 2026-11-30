@@ -293,6 +293,7 @@ MasterService::CommitObjectAware(OrderedOpLogWriter::Reservation&& reservation,
         object_upload_sequences_.erase(name);
         SetObjectWorkLocked(name, std::nullopt);
     }
+    ScheduleObjectWorkLocked();
     if (!forget.empty() && !object_uploads_->FirstObjectUploadForKey(
                                entry.tenant_id, entry.object_key))
         object_uploads_->Remove(entry.tenant_id, entry.object_key);
@@ -700,6 +701,268 @@ void MasterService::UpdateObjectGcMetricsLocked() {
         object_gc_records_.size(), now > oldest ? now - oldest : 0);
 }
 
+void MasterService::ScheduleObjectWorkLocked() {
+    auto next = object_gc_scan_at_;
+    if (!object_work_.empty())
+        next = std::min(next, object_work_.begin()->first);
+    object_storage_worker_.ScheduleAt(next);
+}
+
+// 例如 obj-C 的 PUT 超时，记账路径会保留它一段时间。只有对象属于
+// 当前集群的可扫描命名空间、保留期已过，才允许把它移交给孤儿扫描。
+bool MasterService::CanForgetUncertainObject(
+    const ObjectUploadRecord& record) const {
+    const auto now = ObjectNowMs();
+    return object_storage_adapter_ &&
+           object_storage_adapter_->SupportsGcListing() &&
+           record.object.object_key.starts_with(
+               ObjectStorageGcPrefix(cluster_id_)) &&
+           now >= record.not_before_ms &&
+           now - record.not_before_ms >=
+               object_storage_config_.unknown_upload_retention_ms;
+}
+
+void MasterService::SweepObjectStorageOrphans() {
+    std::string token;
+    {
+        std::lock_guard lock(object_storage_mutex_);
+        if (BackgroundWorker::Clock::now() < object_gc_scan_at_) return;
+        token = object_gc_scan_token_;
+        object_gc_scan_at_ = BackgroundWorker::Clock::now() +
+                             std::chrono::milliseconds(
+                                 object_storage_config_.cleanup_max_backoff_ms);
+    }
+    if (!object_storage_adapter_ ||
+        !object_storage_adapter_->SupportsGcListing() ||
+        GetRestoreLifecycleState() != RestoreLifecycleState::kServing)
+        return;
+    const auto prefix = ObjectStorageGcPrefix(cluster_id_);
+    auto page = object_storage_adapter_->ListPage(
+        prefix, token,
+        std::min<uint64_t>(1000,
+                           object_storage_config_.maintenance_batch_size));
+    if (!page) {
+        MasterMetricManager::instance().inc_object_gc_failures();
+        LOG(WARNING) << "Object orphan listing failed: "
+                     << toString(page.error());
+        return;
+    }
+    ObjectReplicaMutation mutation;
+    mutation.target = object_storage_config_.target;
+    mutation.orphan_deletes = std::vector<std::string>{};
+    const auto now = ObjectNowMs();
+    // LIST 只产生候选。假设 obj-C 在最后一次 DELETE 后才出现，它要
+    // 足够旧、带可用的修改时间，而且在对象登记中已找不到，才会进入候选。
+    for (const auto& object : page->objects) {
+        if (object.logical_key.starts_with(prefix) && object.last_modified_ms &&
+            now >= object.last_modified_ms &&
+            now - object.last_modified_ms >=
+                object_storage_config_.gc_min_object_age_ms &&
+            !object_uploads_->FindObjectUpload(object.logical_key))
+            mutation.orphan_deletes->push_back(object.logical_key);
+    }
+    if (!mutation.orphan_deletes->empty()) {
+        uint64_t sequence;
+        {
+            std::shared_lock lock(master_state_mutex_);
+            if (GetRestoreLifecycleState() != RestoreLifecycleState::kServing)
+                return;
+            // CommitObjectAware rechecks the live registry under its ordering
+            // mutex. Every valid object replica has a record, including hidden
+            // Upsert values. The fenced log prevents a stale leader from using
+            // an incomplete registry; immutable names are never reauthorized.
+            auto appended = AppendOpLogWithDurableFinalize(
+                OpType::OBJECT_STORAGE_MUTATION,
+                std::string(TenantId::kDefaultValue), "__object_orphan_gc__",
+                EncodeObjectMutation(mutation), {});
+            if (!appended) return;
+            sequence = appended->sequence_id;
+        }
+        // 例如扫描结果出来后发生换主，旧主必须先等到带任期保护的删除授权
+        // 持久化，并再次确认 worker 仍可服务，才会发送实际的 DELETE。
+        if (!WaitObjectDurable(sequence)) return;
+        for (const auto& name : *mutation.orphan_deletes) {
+            if (!AdmitsBusinessWorkers()) return;
+            auto removed = object_storage_adapter_->Delete(name);
+            if (!removed && removed.error() != ErrorCode::FILE_NOT_FOUND &&
+                removed.error() != ErrorCode::OBJECT_NOT_FOUND) {
+                MasterMetricManager::instance().inc_object_gc_failures();
+                return;
+            }
+        }
+    }
+    std::lock_guard lock(object_storage_mutex_);
+    // 游标非空就继续下一页；只有整轮扫完才开始等待下一个扫描周期。
+    object_gc_scan_token_ = std::move(page->next_token);
+    object_gc_scan_at_ = BackgroundWorker::Clock::now() +
+                         std::chrono::milliseconds(
+                             object_gc_scan_token_.empty()
+                                 ? object_storage_config_.gc_scan_interval_ms
+                                 : 0);
+}
+
+// 索引按到期时间排序，每次最多处理配置的批量上限。某个对象删除失败
+// 会单独推迟它的下次时间，其他已到期对象仍能继续处理。
+void MasterService::MaintainObjectStorage() {
+    if (!AdmitsBusinessWorkers()) {
+        object_storage_worker_.ScheduleAt(
+            BackgroundWorker::Clock::now() +
+            std::chrono::milliseconds(
+                object_storage_config_.cleanup_interval_ms));
+        return;
+    }
+    for (uint64_t i = 0;
+         i < object_storage_config_.maintenance_batch_size &&
+         object_storage_worker_.IsRunning() && AdmitsBusinessWorkers();
+         ++i) {
+        std::string name;
+        uint64_t sequence;
+        uint64_t generation;
+        {
+            std::lock_guard lock(object_storage_mutex_);
+            if (object_work_.empty() ||
+                object_work_.begin()->first > BackgroundWorker::Clock::now())
+                break;
+            name = object_work_.begin()->second;
+            sequence = object_upload_sequences_.at(name);
+            generation = object_pending_deadlines_.at(name).generation;
+        }
+        auto process = [&] {
+            auto record = object_uploads_->FindObjectUpload(name);
+            if (!record) return;
+            const TenantId tenant(record->tenant_id);
+            {
+                std::shared_lock lock(master_state_mutex_);
+                if (!AdmitsBusinessWorkers()) return;
+                MetadataAccessorRW accessor(this, {tenant, record->key});
+                record = object_uploads_->FindObjectUpload(name);
+                if (!record) return;
+                // 同时检查内存中的副本和值的持久化视图。比如 Upsert 暂时隐藏旧值，
+                // 单凭当前内存状态判断会漏掉仍有引用的旧对象。
+                bool live = accessor.Exists() &&
+                            accessor.Get().GetReplicaByID(record->replica_id);
+                auto logical = object_uploads_->GetMetadata(record->tenant_id,
+                                                            record->key);
+                if (logical) {
+                    for (const auto& replica : logical->replicas)
+                        if (replica.id == record->replica_id) live = true;
+                }
+                if (record->phase != ObjectUploadPhase::RETIRED) {
+                    if (!live) {
+                        RetireObject(*record, default_kv_lease_ttl_,
+                                     ObjectNowMs());
+                        ObjectReplicaMutation mutation;
+                        mutation.target = record->target;
+                        mutation.records.push_back(*record);
+                        auto appended = AppendOpLogWithDurableFinalize(
+                            OpType::OBJECT_STORAGE_MUTATION, record->tenant_id,
+                            record->key, EncodeObjectMutation(mutation), {});
+                        if (!appended)
+                            LOG(WARNING) << "Cannot retire object: "
+                                         << toString(appended.error());
+                    }
+                    return;
+                }
+                std::lock_guard object_lock(object_storage_mutex_);
+                // 例如旧读者已取得 obj-A 的租约，覆盖后的 DELETE 至少要等租约窗口。
+                // 再用记录中的 not_before_ms 核对持久化承诺，时钟回拨时继续等待。
+                const auto lease_deadline =
+                    object_pending_deadlines_.at(name).lease_deadline;
+                const auto steady_now = BackgroundWorker::Clock::now();
+                // A retirement racing with work selection installed a new
+                // deadline.
+                if (steady_now < lease_deadline) return;
+                const auto wall_now = ObjectNowMs();
+                if (record->not_before_ms > wall_now) {
+                    // Recheck the persisted deadline if the wall clock was set
+                    // back.
+                    const auto delay =
+                        std::min(record->not_before_ms - wall_now,
+                                 object_storage_config_.cleanup_interval_ms);
+                    SetObjectWorkLocked(
+                        name, steady_now + std::chrono::milliseconds(delay),
+                        lease_deadline);
+                    return;
+                }
+                // Capture the fresh retirement sequence under the key lock.
+                sequence = object_upload_sequences_.at(name);
+            }
+            // No destructive side effect for an undurable retirement, and no
+            // business locks held across a durability wait or remote DELETE.
+            if (!WaitObjectDurable(sequence)) return;
+            auto deleted = object_storage_adapter_->Delete(name);
+            if (!deleted && deleted.error() != ErrorCode::FILE_NOT_FOUND &&
+                deleted.error() != ErrorCode::OBJECT_NOT_FOUND) {
+                MasterMetricManager::instance().inc_object_gc_failures();
+                LOG(WARNING)
+                    << "Object cleanup failed: " << toString(deleted.error());
+                return;
+            }
+            // 例如 DELETE 返回不存在时，先前超时的 PUT 仍可能晚到。记录继续保留，
+            // 等保留期结束且最后一次 DELETE 成功或对象不存在，再走过期移交。
+            if (!record->upload_finished && !CanForgetUncertainObject(*record))
+                return;
+            std::shared_lock lock(master_state_mutex_);
+            if (!AdmitsBusinessWorkers()) return;
+            MetadataAccessorRW accessor(this, {tenant, record->key});
+            auto current = object_uploads_->FindObjectUpload(name);
+            if (!current || current->phase != ObjectUploadPhase::RETIRED ||
+                (!current->upload_finished &&
+                 !CanForgetUncertainObject(*current)) ||
+                current->not_before_ms > ObjectNowMs())
+                return;
+            ObjectReplicaMutation mutation;
+            mutation.target = current->target;
+            // 已确认上传结束的对象可以直接忘记。结果未知的对象用 expired_forget
+            // 标记移交，未来若晚到，由集群前缀的孤儿扫描发现并清理。
+            if (current->upload_finished)
+                mutation.forget.push_back(name);
+            else
+                mutation.expired_forget = std::vector<std::string>{name};
+            auto appended = AppendOpLogWithDurableFinalize(
+                OpType::OBJECT_STORAGE_MUTATION, current->tenant_id,
+                current->key, EncodeObjectMutation(mutation),
+                [](const OpLogEntry&) {
+                    TestFailPoint::Wait("object_cleanup_forgotten");
+                });
+            if (!appended)
+                LOG(WARNING) << "Cannot persist object cleanup: "
+                             << toString(appended.error());
+        };
+        process();
+        {
+            std::lock_guard lock(object_storage_mutex_);
+            const auto current = object_pending_deadlines_.find(name);
+            // A concurrent completion/retirement has its own new deadline.
+            // Do not overwrite it with this older attempt's retry schedule.
+            // A duplicate notification can advance the log sequence without
+            // changing the work. It must not bypass a failed DELETE's backoff.
+            // 只有当前记录仍属这次 worker 选中的代次，才写回退避时间。一个并发
+            // 完成通知若改变了任务，就保留它刚设好的新期限。
+            if (current != object_pending_deadlines_.end() &&
+                current->second.generation == generation) {
+                const auto delay =
+                    current->second.retired
+                        ? current->second.retry_delay_ms
+                        : object_storage_config_.cleanup_interval_ms;
+                const auto lease_deadline = current->second.lease_deadline;
+                SetObjectWorkLocked(
+                    name,
+                    std::max(current->second.run_at,
+                             BackgroundWorker::Clock::now() +
+                                 std::chrono::milliseconds(delay)),
+                    lease_deadline);
+                object_pending_deadlines_.at(name).retry_delay_ms = std::min(
+                    object_storage_config_.cleanup_max_backoff_ms, delay * 2);
+            }
+        }
+    }
+    SweepObjectStorageOrphans();
+    std::lock_guard lock(object_storage_mutex_);
+    UpdateObjectGcMetricsLocked();
+    ScheduleObjectWorkLocked();
+}
+
 // 接任时从已回放的备库或快照恢复对象登记，接下来把每个可读描述符
 // 和登记逐一对齐。例如写入前只留下 AUTHORIZED 的对象会走退役修复。
 tl::expected<void, ErrorCode> MasterService::RestoreObjectStorageLocked(
@@ -761,6 +1024,8 @@ tl::expected<void, ErrorCode> MasterService::RestoreObjectStorageLocked(
         object_pending_deadlines_.clear();
         object_work_.clear();
         object_gc_records_.clear();
+        object_gc_scan_token_.clear();
+        object_gc_scan_at_ = BackgroundWorker::Clock::now();
         UpdateObjectGcMetricsLocked();
     }
     const auto now = ObjectNowMs();

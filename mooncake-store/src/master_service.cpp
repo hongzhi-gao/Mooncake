@@ -474,6 +474,7 @@ MasterService::MasterService(const MasterServiceConfig& config)
               ClearInvalidHandles();
           }
       }),
+      object_storage_worker_([this] { MaintainObjectStorage(); }),
       kvcs_capacity_refresh_worker_([this] { RefreshKvcsDfsUsage(); }),
       enable_async_segment_cleanup_(!config.enable_ha && !config.enable_cxl),
       default_kv_lease_ttl_(config.default_kv_lease_ttl),
@@ -752,6 +753,10 @@ MasterService::MasterService(const MasterServiceConfig& config)
     client_sessions_.Start();
     VLOG(1) << "action=start_client_session_plane";
     if (dfs_kvcs_capacity_provider_) kvcs_capacity_refresh_worker_.Start();
+    if (object_uploads_) {
+        object_storage_worker_.Start();
+        object_storage_worker_.Schedule();
+    }
 
     eviction_running_ = true;
     eviction_thread_ = std::thread(&MasterService::EvictionThreadFunc, this);
@@ -966,6 +971,7 @@ MasterService::~MasterService() {
     drain_job_deadline_scheduler_.Stop();
     graceful_unmount_scheduler_.Stop();
     replica_cleanup_worker_.Stop();
+    object_storage_worker_.Stop();
     kvcs_capacity_refresh_worker_.Stop();
 #ifdef USE_NOF
     nof_heartbeat_running_ = false;
@@ -3735,6 +3741,7 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyState(
     lifecycle_state_.store(result.has_value() ? RestoreLifecycleState::kReady
                                               : RestoreLifecycleState::kFailed,
                            std::memory_order_release);
+    if (result && object_uploads_) object_storage_worker_.Schedule();
     LOG(INFO) << "Restore lifecycle -> "
               << RestoreLifecycleStateToString(lifecycle_state_.load());
     return result;
