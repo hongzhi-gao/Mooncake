@@ -25,7 +25,10 @@ constexpr char kUnsignedPayload[] = "UNSIGNED-PAYLOAD";
 }  // namespace
 
 tl::expected<void, ErrorCode> S3ObjectStorageAdapter::Init() {
-    auto config = S3AdapterConfig::FromEnvironment();
+    // 对象副本的地址等信息优先来自显式目标。旧构造路径仍允许由进程环境填充，
+    // 适配器初始化也会在本进程加载签名所需的凭据。
+    auto config =
+        S3AdapterConfig::FromEnvironment(target_ ? &*target_ : nullptr);
     if (!config.has_value()) {
         return tl::make_unexpected(config.error());
     }

@@ -11,11 +11,14 @@ set(MOONCAKE_STORE_SHARED_SOURCES
     etcd_helper.cpp
     uds_transport.cpp
     config/distributed_storage_config.cpp
+    # 目标配置由共享对象库编译，Master 与客户端可校验同一组字段。
+    config/object_storage_config.cpp
     config/rpc_protocol_config.cpp
     config/replica_selection_config.cpp
     config/store_cluster_identity_config.cpp
     storage/distributed/distributed_storage_backend.cpp
     storage/distributed/object_storage_backend.cpp
+    storage/distributed/object_replica_io.cpp
     storage/distributed/posix_fs_adapter.cpp
     common/file_util.cpp
     storage/distributed/kvcs/kvcs_efc_target.cpp
@@ -267,7 +270,9 @@ if(CURL_FOUND AND OpenSSL_FOUND)
   set(MOONCAKE_OSS_ADAPTER_ENABLED
       TRUE
       CACHE INTERNAL "Whether the Alibaba Cloud OSS adapter is built")
-  list(APPEND MOONCAKE_STORE_CLIENT_SOURCES config/oss_adapter_config.cpp
+  # OSS 依赖 curl 和 OpenSSL，只有满足构建条件时才加入适配器实现。
+  # 启用对象副本后若选择未编入的 OSS，工厂会明确返回不支持。
+  list(APPEND MOONCAKE_STORE_SHARED_SOURCES config/oss_adapter_config.cpp
        storage/distributed/oss_adapter.cpp)
   list(APPEND EXTRA_LIBS CURL::libcurl OpenSSL::Crypto)
   add_definitions(-DHAVE_OSS_ADAPTER)
@@ -288,7 +293,8 @@ if(CURL_FOUND AND OpenSSL_FOUND)
       CACHE INTERNAL "Whether the S3-compatible adapter is built")
   list(
     APPEND
-    MOONCAKE_STORE_CLIENT_SOURCES
+    MOONCAKE_STORE_SHARED_SOURCES
+    # REST 公共实现与 S3 适配器使用相同的 HTTP 和签名依赖。
     storage/distributed/rest_object_storage_adapter.cpp
     storage/distributed/object_storage_xml.cpp
     config/s3_adapter_config.cpp
@@ -577,8 +583,9 @@ add_library(mooncake_store_shared_objects OBJECT
             ${MOONCAKE_STORE_SHARED_SOURCES})
 set_target_properties(mooncake_store_shared_objects
                       PROPERTIES POSITION_INDEPENDENT_CODE ON)
-target_include_directories(mooncake_store_shared_objects
-                           PRIVATE ${MOONCAKE_STORE_INCLUDE_DIRS})
+target_include_directories(
+  mooncake_store_shared_objects PRIVATE ${MOONCAKE_STORE_INCLUDE_DIRS}
+                                        ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(
   mooncake_store_shared_objects
   PRIVATE Mooncake::boost
@@ -590,6 +597,11 @@ target_link_libraries(
           $<$<PLATFORM_ID:Linux>:numa>
           asio_shared
           yalantinglibs::yalantinglibs)
+# 共享库直接链接 HTTP 与加密实现，让所有引用工厂的目标获得相同依赖。
+if(CURL_FOUND AND OpenSSL_FOUND)
+  target_link_libraries(mooncake_store_shared_objects PRIVATE CURL::libcurl
+                                                              OpenSSL::Crypto)
+endif()
 if(MOONCAKE_KVCS_SDK_FOUND)
   target_compile_definitions(mooncake_store_shared_objects
                              PRIVATE MOONCAKE_HAVE_KVCS_SDK=1)

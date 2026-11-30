@@ -5,6 +5,7 @@
 #include <boost/property_tree/xml_parser.hpp>
 
 #include <charconv>
+#include <chrono>
 #include <optional>
 #include <sstream>
 #include <system_error>
@@ -137,6 +138,47 @@ std::optional<size_t> ParseSize(std::string text) {
     return value;
 }
 
+// S3 和 OSS 返回 UTC 的 ISO 8601 时间，可以带小数秒。
+// 时间缺失或无效的条目不能当作很老的对象来回收。
+// LastModified 用 UTC 毫秒表达，例如 .123Z 保留 123 ms。
+// 解析失败置 0，后续扫描会跳过它，避免把坏时间当成可删除的老对象。
+uint64_t ParseLastModified(const std::string& text) {
+    if (text.size() < 20 || text[4] != '-' || text[7] != '-' ||
+        text[10] != 'T' || text[13] != ':' || text[16] != ':' ||
+        text.back() != 'Z')
+        return 0;
+    auto number = [&](size_t start, size_t count) -> int {
+        int result = 0;
+        for (size_t i = start; i < start + count; ++i) {
+            if (text[i] < '0' || text[i] > '9') return -1;
+            result = result * 10 + text[i] - '0';
+        }
+        return result;
+    };
+    const int y = number(0, 4), m = number(5, 2), d = number(8, 2);
+    const int h = number(11, 2), minute = number(14, 2), sec = number(17, 2);
+    using namespace std::chrono;
+    const year_month_day date{year(y), month(m), day(d)};
+    if (y < 1970 || !date.ok() || h < 0 || h > 23 || minute < 0 ||
+        minute > 59 || sec < 0 || sec > 59)
+        return 0;
+    int fraction = 0;
+    if (text.size() != 20) {
+        if (text[19] != '.' || text.size() < 22) return 0;
+        int scale = 100;
+        for (size_t i = 20; i + 1 < text.size(); ++i) {
+            if (text[i] < '0' || text[i] > '9') return 0;
+            fraction += (text[i] - '0') * scale;
+            scale /= 10;
+        }
+    }
+    return duration_cast<milliseconds>(sys_days(date).time_since_epoch() +
+                                       hours(h) + minutes(minute) +
+                                       seconds(sec))
+               .count() +
+           fraction;
+}
+
 }  // namespace
 
 tl::expected<ListObjectsPage, std::string> ParseListObjectsV2(
@@ -164,7 +206,10 @@ tl::expected<ListObjectsPage, std::string> ParseListObjectsV2(
         const auto size = ParseSize(std::move(*size_text));
         if (!size)
             return tl::make_unexpected("Contents element has an invalid Size");
-        page.objects.push_back({std::move(*key), *size});
+        page.objects.push_back(
+            {std::move(*key), *size,
+             ParseLastModified(
+                 OnlyChildText(contents, "LastModified").value_or(""))});
     }
 
     // IsTruncated is mandatory: without it the end of the listing cannot be
@@ -183,6 +228,16 @@ tl::expected<ListObjectsPage, std::string> ParseListObjectsV2(
     page.next_continuation_token =
         root->get<std::string>("NextContinuationToken", "");
     return page;
+}
+
+// PUT 的 400/409 只有拿到无歧义的服务端错误码才能确认拒绝。
+// 例如响应被截断、混入 NUL 或缺少唯一 Code 时，返回空码让上层保守处理。
+std::string ParseErrorCode(std::string_view body) {
+    if (body.find('\0') != std::string_view::npos) return {};
+    const auto document = ReadDocument(body, nullptr);
+    if (!document) return {};
+    const ptree::ptree* root = Root(*document, "Error");
+    return root ? OnlyChildText(*root, "Code").value_or("") : "";
 }
 
 std::string ErrorCodeAndMessage(std::string_view body) {

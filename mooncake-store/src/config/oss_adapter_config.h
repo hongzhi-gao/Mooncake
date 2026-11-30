@@ -5,6 +5,7 @@
 #include <ylt/util/tl/expected.hpp>
 
 #include "types.h"
+#include "config/object_storage_config.h"
 
 namespace mooncake {
 
@@ -21,7 +22,9 @@ struct OssAdapterConfig {
     int receive_buffer_size = 1024 * 1024;
     int upload_buffer_size = 1024 * 1024;
 
-    static tl::expected<OssAdapterConfig, ErrorCode> FromEnvironment();
+    // 可传 Master 的对象目标来覆盖连接信息。保留无参入口供原有环境变量部署使用。
+    static tl::expected<OssAdapterConfig, ErrorCode> FromEnvironment(
+        const ObjectReplicaTarget* target = nullptr);
 };
 
 }  // namespace mooncake

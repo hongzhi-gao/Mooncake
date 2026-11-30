@@ -84,6 +84,21 @@ TEST_F(OssAdapterConfigTest, InitUsesCompatibilityAliases) {
     EXPECT_TRUE(adapter.Init());
 }
 
+TEST_F(OssAdapterConfigTest,
+       // 显式目标的连接字段覆盖环境变量。特意把显式 region 清空时应失败，
+       // 避免旧环境配置意外替代 Master 本应给出的签名区域。
+       ObjectReplicaRegionIsExplicitAndOverridesEnvironment) {
+    SetRequiredPrimary();
+    Set("MOONCAKE_OSS_ANONYMOUS", "true");
+    ObjectReplicaTarget target{
+        "oss", "https://objects.example.com", "bucket", "", "cluster", false};
+    EXPECT_FALSE(OssAdapterConfig::FromEnvironment(&target));
+    target.region = "cn-hangzhou";
+    const auto config = OssAdapterConfig::FromEnvironment(&target);
+    ASSERT_TRUE(config);
+    EXPECT_EQ(config->region, "cn-hangzhou");
+}
+
 TEST_F(OssAdapterConfigTest, EmptyPrimaryOverridesCompatibilityAlias) {
     Set("OSS_ENDPOINT", "https://oss.example.com");
     Set("MOONCAKE_OSS_ENDPOINT", "");

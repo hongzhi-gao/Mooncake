@@ -1,3 +1,4 @@
+#include "storage/distributed/object_storage_xml.h"
 #include "storage/distributed/oss_adapter.h"
 
 #include <curl/curl.h>
@@ -308,7 +309,9 @@ OssObjectStorageAdapter::OssObjectStorageAdapter(std::string key_prefix)
 }
 
 tl::expected<void, ErrorCode> OssObjectStorageAdapter::Init() {
-    auto config = OssAdapterConfig::FromEnvironment();
+    auto config =
+        // 有显式目标时按 Master 的地址建后端，原有适配器调用仍可从环境取目标。
+        OssAdapterConfig::FromEnvironment(target_ ? &*target_ : nullptr);
     if (!config.has_value()) {
         return tl::make_unexpected(config.error());
     }
@@ -528,7 +531,11 @@ OssObjectStorageAdapter::Request(
     const std::string& method, const std::string& physical_key,
     const std::map<std::string, std::string>& query, const char* body,
     size_t body_size, const std::string& range, const iovec* upload_iov,
-    int upload_iovcnt, void* download_buffer, size_t download_capacity) const {
+    int upload_iovcnt, void* download_buffer, size_t download_capacity,
+    bool* may_exist) const {
+    // 先将结果置为确定未写。构造请求前出错会保留该值；真正调用 HTTP 后，
+    // 再用响应或传输错误把它更新为可能写入。
+    if (may_exist) *may_exist = false;
     if (!initialized_) {
         return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
     }
@@ -544,6 +551,9 @@ OssObjectStorageAdapter::Request(
 
     const CURLcode result = curl_easy_perform(context.curl);
     curl_easy_getinfo(context.curl, CURLINFO_RESPONSE_CODE, &response.status);
+    if (may_exist)
+        *may_exist = object_storage_http::PutMayExist(result, response.status,
+                                                      context.error_body);
     response.transferred = context.download_context.transferred;
     response.body = std::move(context.error_body);
     // Preserve 404/416 when receiving their oversized bodies was aborted
@@ -575,11 +585,21 @@ tl::expected<void, ErrorCode> OssObjectStorageAdapter::Put(
 
 tl::expected<void, ErrorCode> OssObjectStorageAdapter::PutV(
     const std::string& logical_key, const iovec* iov, int iovcnt) {
+    bool may_exist;
+    return PutVOnceWithOutcome(logical_key, iov, iovcnt, may_exist);
+}
+
+// 走现有向量上传的序列化和校验，但关闭重试。这样响应丢失时，
+// Master 只需追踪这一次尝试生成的对象。
+tl::expected<void, ErrorCode> OssObjectStorageAdapter::PutVOnceWithOutcome(
+    const std::string& logical_key, const iovec* iov, int iovcnt,
+    bool& may_exist) {
+    may_exist = false;
     auto total = GetIovecSize(iov, iovcnt);
     if (!total) return tl::make_unexpected(total.error());
-    if (*total == 0) return Put(logical_key, {});
-    auto response = Request("PUT", LogicalToPhysicalKey(logical_key), {},
-                            nullptr, *total, "", iov, iovcnt);
+    auto response =
+        Request("PUT", LogicalToPhysicalKey(logical_key), {}, nullptr, *total,
+                "", *total ? iov : nullptr, iovcnt, nullptr, 0, &may_exist);
     if (!response) return tl::make_unexpected(response.error());
     if (!IsSuccess(response->status))
         return tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
@@ -882,50 +902,54 @@ tl::expected<size_t, ErrorCode> OssObjectStorageAdapter::GetSize(
     }
 }
 
+tl::expected<ObjectListPage, ErrorCode> OssObjectStorageAdapter::ListPage(
+    const std::string& logical_prefix, const std::string& token, size_t limit) {
+    // 服务请求页不能空或超过 1,000 个对象。先以命名空间前缀请求，
+    // 解码后再检查逻辑前缀，防止错误的列表响应扩大 GC 范围。
+    if (!limit || limit > 1000)
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    std::map<std::string, std::string> query{
+        {"encoding-type", "url"},
+        {"list-type", "2"},
+        {"max-keys", std::to_string(limit)},
+        {"prefix", LogicalToPhysicalKey(logical_prefix)}};
+    if (!token.empty()) query["continuation-token"] = token;
+    auto response = Request("GET", "", query);
+    if (!response) return tl::make_unexpected(response.error());
+    if (!IsSuccess(response->status))
+        return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
+    auto page = object_storage_xml::ParseListObjectsV2(response->body);
+    if (!page || page->objects.size() > limit)
+        return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
+    ObjectListPage result;
+    for (auto& object : page->objects) {
+        auto key = PhysicalToLogicalKey(UriDecode(object.key));
+        if (!key || !key->starts_with(logical_prefix))
+            return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
+        result.objects.push_back(
+            {std::move(*key), object.size, object.last_modified_ms});
+    }
+    // 只有明确还没到末页时才返回游标。截断页若返回空或重复的游标，
+    // 把它视为读取错误，避免维护任务永远扫同一页。
+    if (page->is_truncated) {
+        result.next_token = std::move(page->next_continuation_token);
+        result.next_token = UriDecode(result.next_token);
+        if (result.next_token.empty() || result.next_token == token)
+            return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
+    }
+    return result;
+}
+
 tl::expected<std::vector<KeyInfo>, ErrorCode>
 OssObjectStorageAdapter::ListKeys() {
-    const std::string prefix = PhysicalPrefix();
+    // 原有完整列表接口逐页汇总。GC 调用 ListPage，从而能控制每轮的 I/O。
     std::vector<KeyInfo> keys;
     std::string token;
     do {
-        std::map<std::string, std::string> query{{"encoding-type", "url"},
-                                                 {"list-type", "2"},
-                                                 {"max-keys", "1000"},
-                                                 {"prefix", prefix}};
-        if (!token.empty()) query["continuation-token"] = token;
-        auto response = Request("GET", "", query);
-        if (!response) return tl::make_unexpected(response.error());
-        if (!IsSuccess(response->status))
-            return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
-
-        size_t pos = 0;
-        while ((pos = response->body.find("<Contents>", pos)) !=
-               std::string::npos) {
-            const size_t end = response->body.find("</Contents>", pos);
-            if (end == std::string::npos) break;
-            const std::string_view item(response->body.data() + pos,
-                                        end + 11 - pos);
-            std::string physical_key = UriDecode(XmlValue(item, "Key"));
-            const std::string size_value = XmlValue(item, "Size");
-            auto logical_key = PhysicalToLogicalKey(physical_key);
-            if (!logical_key) return tl::make_unexpected(logical_key.error());
-            try {
-                const auto value = std::stoull(size_value);
-                if (value > std::numeric_limits<size_t>::max())
-                    return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
-                keys.push_back(
-                    {std::move(*logical_key), static_cast<size_t>(value)});
-            } catch (...) {
-                return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
-            }
-            pos = end + 11;
-        }
-        token = UriDecode(XmlValue(response->body, "NextContinuationToken"));
-        const std::string truncated = boost::algorithm::to_lower_copy(
-            XmlValue(response->body, "IsTruncated"));
-        if (truncated != "true") token.clear();
-        if (truncated == "true" && token.empty())
-            return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
+        auto page = ListPage("", token, 1000);
+        if (!page) return tl::make_unexpected(page.error());
+        for (auto& object : page->objects) keys.push_back(std::move(object));
+        token = std::move(page->next_token);
     } while (!token.empty());
     return keys;
 }

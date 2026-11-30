@@ -40,6 +40,12 @@ class RestObjectStorageAdapter : public ObjectStorageAdapter {
                                            int iovcnt) override;
     bool SupportsSinglePutAttempt() const override { return true; }
     bool SupportsSinglePutVAttempt() const override { return true; }
+    // 同步副本通过这个入口只发一次向量 PUT。底层请求仍返回原错误码，
+    // 另用 may_exist 传递是否需要回收的判断。
+    tl::expected<void, ErrorCode> PutVOnceWithOutcome(const std::string& key,
+                                                      const iovec* iov,
+                                                      int count,
+                                                      bool& may_exist) override;
     tl::expected<size_t, ErrorCode> Get(const std::string& logical_key,
                                         void* buf, size_t len) override;
     tl::expected<size_t, ErrorCode> GetRange(const std::string& logical_key,
@@ -52,6 +58,12 @@ class RestObjectStorageAdapter : public ObjectStorageAdapter {
     tl::expected<bool, ErrorCode> Exists(
         const std::string& logical_key) override;
     tl::expected<std::vector<KeyInfo>, ErrorCode> ListKeys() override;
+    // 限制每次请求中的对象数，把游标交给上层。REST 后端可按厂商协议选择
+    // 是否解码游标，调用方直接把上一页返回的值传回来。
+    tl::expected<ObjectListPage, ErrorCode> ListPage(const std::string&,
+                                                     const std::string&,
+                                                     size_t) override;
+    bool SupportsGcListing() const override { return true; }
     tl::expected<void, ErrorCode> CheckHealth() override;
 
     // Operations that are intentionally not part of the common
@@ -125,14 +137,16 @@ class RestObjectStorageAdapter : public ObjectStorageAdapter {
         const char* body = nullptr, size_t body_size = 0,
         const std::string& range = "", const iovec* upload_iov = nullptr,
         int upload_iovcnt = 0, void* download_buffer = nullptr,
-        size_t download_capacity = 0, bool retry = true) const;
+        size_t download_capacity = 0, bool retry = true,
+        bool* may_exist = nullptr) const;
 
     tl::expected<void, ErrorCode> PutImpl(const std::string& logical_key,
                                           std::span<const char> data,
                                           bool retry);
     tl::expected<void, ErrorCode> PutVImpl(const std::string& logical_key,
                                            const iovec* iov, int iovcnt,
-                                           bool retry);
+                                           bool retry,
+                                           bool* may_exist = nullptr);
 
     // Runs the batch, then retries requests that failed transiently.
     std::vector<tl::expected<size_t, ErrorCode>> RequestBatch(

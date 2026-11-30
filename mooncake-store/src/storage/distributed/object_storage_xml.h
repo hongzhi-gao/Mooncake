@@ -6,6 +6,7 @@
 // adapter.
 
 #include <cstddef>
+#include <cstdint>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -17,6 +18,8 @@ namespace mooncake::object_storage_xml {
 struct ListedObject {
     std::string key;  // XML-decoded, otherwise as sent by the service
     size_t size = 0;
+    // UTC Unix 时间（毫秒）；0 表示服务端时间缺失或无法解析，GC 跳过该条目。
+    uint64_t last_modified_ms = 0;
 };
 
 struct ListObjectsPage {
@@ -33,6 +36,9 @@ struct ListObjectsPage {
 // listing must not be mistaken for a complete one.
 tl::expected<ListObjectsPage, std::string> ParseListObjectsV2(
     std::string_view body);
+
+// 仅提取 Error 中唯一且只有文本的 Code；否则返回空字符串。
+std::string ParseErrorCode(std::string_view body);
 
 // Returns "Code: Message" from an Error document, or an empty string when
 // the body carries neither.

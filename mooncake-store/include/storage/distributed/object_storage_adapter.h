@@ -16,6 +16,15 @@ struct KeyInfo {
     // Decoded Mooncake logical key, not a provider-specific physical key.
     std::string logical_key;
     size_t size = 0;
+    // Unix 毫秒时间。零表示缺失或无效，不能作为回收依据。
+    uint64_t last_modified_ms = 0;
+};
+
+// 这一页带对象元数据和下一页游标，供 GC 流式筛选。
+// 例如桶里有几十万对象，维护任务只需要保存当前页和游标。
+struct ObjectListPage {
+    std::vector<KeyInfo> objects;
+    std::string next_token;
 };
 
 struct ObjectPutRequest {
@@ -110,6 +119,16 @@ class ObjectStorageAdapter {
     // from the adapter's configured physical namespace.
     virtual tl::expected<std::vector<KeyInfo>, ErrorCode> ListKeys() = 0;
 
+    // 按逻辑前缀取有限的一页。游标由服务端解释，调用方直接传回。
+    // 例如扫描某个集群前缀时，先用空 token 取最多 limit 条，再原样传回
+    // next_token。空的 next_token 表示本轮扫描到头，修改时间供上层判断对象年龄。
+    virtual tl::expected<ObjectListPage, ErrorCode> ListPage(
+        const std::string& logical_prefix, const std::string& token,
+        size_t limit) {
+        return tl::make_unexpected(ErrorCode::NOT_SUPPORTED);
+    }
+    virtual bool SupportsGcListing() const { return false; }
+
     virtual tl::expected<void, ErrorCode> Init() = 0;
 
     // Performs an end-to-end service check after Init(). Implementations may
@@ -145,6 +164,15 @@ class ObjectStorageAdapter {
             return tl::make_unexpected(ErrorCode::NOT_SUPPORTED);
         }
         return PutV(logical_key, iov, iovcnt);
+    }
+    // 一次 PUT 可能写入对象时为 true，响应丢失也属于这种情况。
+    // 无法确认服务端拒绝时，适配器按可能存在处理。
+    // 适配器可在明确拒绝时把 may_exist 置为 false。缺少这种判断的实现应
+    // 保守地保留 true，上层即使收到上传错误也会继续跟踪可能遗留的对象。
+    virtual tl::expected<void, ErrorCode> PutVOnceWithOutcome(
+        const std::string& key, const iovec* iov, int count, bool& may_exist) {
+        may_exist = true;
+        return PutVOnce(key, iov, count);
     }
 };
 

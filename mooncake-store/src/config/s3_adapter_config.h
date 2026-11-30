@@ -5,6 +5,7 @@
 #include <ylt/util/tl/expected.hpp>
 
 #include "types.h"
+#include "config/object_storage_config.h"
 
 namespace mooncake {
 
@@ -21,7 +22,10 @@ struct S3AdapterConfig {
     int receive_buffer_size = 1024 * 1024;
     int upload_buffer_size = 1024 * 1024;
 
-    static tl::expected<S3AdapterConfig, ErrorCode> FromEnvironment();
+    // 同步副本传入显式目标，原有调用可沿用环境配置。对象地址的来源不同，
+    // 访问凭据始终由当前进程加载。
+    static tl::expected<S3AdapterConfig, ErrorCode> FromEnvironment(
+        const ObjectReplicaTarget* target = nullptr);
 };
 
 }  // namespace mooncake
