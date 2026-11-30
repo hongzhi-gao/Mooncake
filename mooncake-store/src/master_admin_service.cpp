@@ -1142,16 +1142,28 @@ struct HttpLocalDiskReplicaInfo {
              transport_endpoint);
 };
 
+// 管理 API 用 object_key 和 object_size 说明对象副本指向哪里、占多少字节。
+// 例如 kv/demo 的对象份在这里返回 obj-A 和大小，逻辑 key 仍用于外层查询。
+struct HttpObjectStorageReplicaInfo {
+    std::string object_key;
+    uint64_t object_size;
+    YLT_REFL(HttpObjectStorageReplicaInfo, object_key, object_size);
+};
+
 struct HttpBatchQueryKeyResult {
     bool ok{false};
     std::optional<std::string> error;
     std::optional<std::vector<AllocatedBuffer::Descriptor>> values;
+    // 纯对象结果可以同时有空的 values 和非空的 object_storage_values。
+    // 前者保留内存副本字段的形状，后者单独列出对象存储副本。
+    std::optional<std::vector<HttpObjectStorageReplicaInfo>>
+        object_storage_values;
     std::optional<std::vector<HttpDiskReplicaInfo>> disk_values;
     std::optional<std::vector<HttpLocalDiskReplicaInfo>> local_disk_values;
     std::optional<std::vector<AllocatedBuffer::Descriptor>> nof_values;
 };
 YLT_REFL(HttpBatchQueryKeyResult, ok, error, values, disk_values,
-         local_disk_values, nof_values);
+         local_disk_values, nof_values, object_storage_values);
 
 struct HttpBatchQueryKeysResponse {
     bool success{false};
@@ -1218,6 +1230,15 @@ void MasterAdminServer::HandleBatchQueryKeys(
                         HttpLocalDiskReplicaInfo{UuidToString(d.client_id),
                                                  d.object_size,
                                                  d.transport_endpoint});
+                // 把查询返回的对象描述符映射成管理接口的精简结构。例如混合写可同时
+                // 在 values 中看到内存份，在 object_storage_values 中看到对象份。
+                } else if (replica.is_object_storage_replica()) {
+                    if (!item.object_storage_values)
+                        item.object_storage_values.emplace();
+                    const auto& object =
+                        replica.get_object_storage_descriptor();
+                    item.object_storage_values->push_back(
+                        {object.object_key, object.object_size});
                 } else if (replica.is_nof_replica()) {
                     if (!item.nof_values.has_value()) {
                         item.nof_values =

@@ -11888,7 +11888,10 @@ MasterService::KvMediaMasks MasterService::KvMediaMasksForMetadata(
             if (complete && !replica.has_stale_local_disk_client()) {
                 masks.live |= KvEventPublisher::kMediumDisk;
             }
-        } else if (replica.is_disk_replica() || replica.is_dfs_replica()) {
+        // 对象副本沿用订阅器已有的 disk 介质。比如混合写先看到 cpu 和 disk；
+        // 淘汰内存份时只撤掉 cpu，对象份仍可用，因此 disk 继续保留。
+        } else if (replica.is_disk_replica() || replica.is_dfs_replica() ||
+                   replica.is_object_storage_replica()) {
             masks.retained |= KvEventPublisher::kMediumDisk;
             if (complete) {
                 masks.live |= KvEventPublisher::kMediumDisk;
