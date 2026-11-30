@@ -291,6 +291,7 @@ MasterService::CommitObjectAware(OrderedOpLogWriter::Reservation&& reservation,
         object_upload_sequences_.erase(name);
         SetObjectWorkLocked(name, std::nullopt);
     }
+    ScheduleObjectWorkLocked();
     if (!forget.empty() && !object_uploads_->FirstObjectUploadForKey(
                                entry.tenant_id, entry.object_key))
         object_uploads_->Remove(entry.tenant_id, entry.object_key);
@@ -674,6 +675,249 @@ void MasterService::UpdateObjectGcMetricsLocked() {
         object_gc_records_.size(), now > oldest ? now - oldest : 0);
 }
 
+void MasterService::ScheduleObjectWorkLocked() {
+    auto next = object_gc_scan_at_;
+    if (!object_work_.empty())
+        next = std::min(next, object_work_.begin()->first);
+    object_storage_worker_.ScheduleAt(next);
+}
+
+bool MasterService::CanForgetUncertainObject(
+    const ObjectUploadRecord& record) const {
+    const auto now = ObjectNowMs();
+    return object_storage_adapter_ &&
+           object_storage_adapter_->SupportsGcListing() &&
+           record.object.object_key.starts_with(
+               ObjectStorageGcPrefix(cluster_id_)) &&
+           now >= record.not_before_ms &&
+           now - record.not_before_ms >=
+               object_storage_config_.unknown_upload_retention_ms;
+}
+
+void MasterService::SweepObjectStorageOrphans() {
+    std::string token;
+    {
+        std::lock_guard lock(object_storage_mutex_);
+        if (BackgroundWorker::Clock::now() < object_gc_scan_at_) return;
+        token = object_gc_scan_token_;
+        object_gc_scan_at_ = BackgroundWorker::Clock::now() +
+                             std::chrono::milliseconds(
+                                 object_storage_config_.cleanup_max_backoff_ms);
+    }
+    if (!object_storage_adapter_ ||
+        !object_storage_adapter_->SupportsGcListing() ||
+        GetRestoreLifecycleState() != RestoreLifecycleState::kServing)
+        return;
+    const auto prefix = ObjectStorageGcPrefix(cluster_id_);
+    auto page = object_storage_adapter_->ListPage(
+        prefix, token,
+        std::min<uint64_t>(1000,
+                           object_storage_config_.maintenance_batch_size));
+    if (!page) {
+        MasterMetricManager::instance().inc_object_gc_failures();
+        LOG(WARNING) << "Object orphan listing failed: "
+                     << toString(page.error());
+        return;
+    }
+    ObjectReplicaMutation mutation;
+    mutation.target = object_storage_config_.target;
+    mutation.orphan_deletes = std::vector<std::string>{};
+    const auto now = ObjectNowMs();
+    for (const auto& object : page->objects) {
+        if (object.logical_key.starts_with(prefix) && object.last_modified_ms &&
+            now >= object.last_modified_ms &&
+            now - object.last_modified_ms >=
+                object_storage_config_.gc_min_object_age_ms &&
+            !object_uploads_->FindObjectUpload(object.logical_key))
+            mutation.orphan_deletes->push_back(object.logical_key);
+    }
+    if (!mutation.orphan_deletes->empty()) {
+        uint64_t sequence;
+        {
+            std::shared_lock lock(master_state_mutex_);
+            if (GetRestoreLifecycleState() != RestoreLifecycleState::kServing)
+                return;
+            // CommitObjectAware rechecks the live registry under its ordering
+            // mutex. Every valid object replica has a record, including hidden
+            // Upsert values. The fenced log prevents a stale leader from using
+            // an incomplete registry; immutable names are never reauthorized.
+            auto appended = AppendOpLogWithDurableFinalize(
+                OpType::OBJECT_STORAGE_MUTATION,
+                std::string(TenantId::kDefaultValue), "__object_orphan_gc__",
+                EncodeObjectMutation(mutation), {});
+            if (!appended) return;
+            sequence = appended->sequence_id;
+        }
+        if (!WaitObjectDurable(sequence)) return;
+        for (const auto& name : *mutation.orphan_deletes) {
+            if (!AdmitsBusinessWorkers()) return;
+            auto removed = object_storage_adapter_->Delete(name);
+            if (!removed && removed.error() != ErrorCode::FILE_NOT_FOUND &&
+                removed.error() != ErrorCode::OBJECT_NOT_FOUND) {
+                MasterMetricManager::instance().inc_object_gc_failures();
+                return;
+            }
+        }
+    }
+    std::lock_guard lock(object_storage_mutex_);
+    object_gc_scan_token_ = std::move(page->next_token);
+    object_gc_scan_at_ = BackgroundWorker::Clock::now() +
+                         std::chrono::milliseconds(
+                             object_gc_scan_token_.empty()
+                                 ? object_storage_config_.gc_scan_interval_ms
+                                 : 0);
+}
+
+void MasterService::MaintainObjectStorage() {
+    if (!AdmitsBusinessWorkers()) {
+        object_storage_worker_.ScheduleAt(
+            BackgroundWorker::Clock::now() +
+            std::chrono::milliseconds(
+                object_storage_config_.cleanup_interval_ms));
+        return;
+    }
+    for (uint64_t i = 0;
+         i < object_storage_config_.maintenance_batch_size &&
+         object_storage_worker_.IsRunning() && AdmitsBusinessWorkers();
+         ++i) {
+        std::string name;
+        uint64_t sequence;
+        uint64_t generation;
+        {
+            std::lock_guard lock(object_storage_mutex_);
+            if (object_work_.empty() ||
+                object_work_.begin()->first > BackgroundWorker::Clock::now())
+                break;
+            name = object_work_.begin()->second;
+            sequence = object_upload_sequences_.at(name);
+            generation = object_pending_deadlines_.at(name).generation;
+        }
+        auto process = [&] {
+            auto record = object_uploads_->FindObjectUpload(name);
+            if (!record) return;
+            const TenantId tenant(record->tenant_id);
+            {
+                std::shared_lock lock(master_state_mutex_);
+                if (!AdmitsBusinessWorkers()) return;
+                MetadataAccessorRW accessor(this, {tenant, record->key});
+                record = object_uploads_->FindObjectUpload(name);
+                if (!record) return;
+                bool live = accessor.Exists() &&
+                            accessor.Get().GetReplicaByID(record->replica_id);
+                auto logical = object_uploads_->GetMetadata(record->tenant_id,
+                                                            record->key);
+                if (logical) {
+                    for (const auto& replica : logical->replicas)
+                        if (replica.id == record->replica_id) live = true;
+                }
+                if (record->phase != ObjectUploadPhase::RETIRED) {
+                    if (!live) {
+                        RetireObject(*record, default_kv_lease_ttl_,
+                                     ObjectNowMs());
+                        ObjectReplicaMutation mutation;
+                        mutation.target = record->target;
+                        mutation.records.push_back(*record);
+                        auto appended = AppendOpLogWithDurableFinalize(
+                            OpType::OBJECT_STORAGE_MUTATION, record->tenant_id,
+                            record->key, EncodeObjectMutation(mutation), {});
+                        if (!appended)
+                            LOG(WARNING) << "Cannot retire object: "
+                                         << toString(appended.error());
+                    }
+                    return;
+                }
+                std::lock_guard object_lock(object_storage_mutex_);
+                const auto lease_deadline =
+                    object_pending_deadlines_.at(name).lease_deadline;
+                const auto steady_now = BackgroundWorker::Clock::now();
+                // A retirement racing with work selection installed a new
+                // deadline.
+                if (steady_now < lease_deadline) return;
+                const auto wall_now = ObjectNowMs();
+                if (record->not_before_ms > wall_now) {
+                    // Recheck the persisted deadline if the wall clock was set
+                    // back.
+                    const auto delay =
+                        std::min(record->not_before_ms - wall_now,
+                                 object_storage_config_.cleanup_interval_ms);
+                    SetObjectWorkLocked(
+                        name, steady_now + std::chrono::milliseconds(delay),
+                        lease_deadline);
+                    return;
+                }
+                // Capture the fresh retirement sequence under the key lock.
+                sequence = object_upload_sequences_.at(name);
+            }
+            // No destructive side effect for an undurable retirement, and no
+            // business locks held across a durability wait or remote DELETE.
+            if (!WaitObjectDurable(sequence)) return;
+            auto deleted = object_storage_adapter_->Delete(name);
+            if (!deleted && deleted.error() != ErrorCode::FILE_NOT_FOUND &&
+                deleted.error() != ErrorCode::OBJECT_NOT_FOUND) {
+                MasterMetricManager::instance().inc_object_gc_failures();
+                LOG(WARNING)
+                    << "Object cleanup failed: " << toString(deleted.error());
+                return;
+            }
+            if (!record->upload_finished && !CanForgetUncertainObject(*record))
+                return;
+            std::shared_lock lock(master_state_mutex_);
+            if (!AdmitsBusinessWorkers()) return;
+            MetadataAccessorRW accessor(this, {tenant, record->key});
+            auto current = object_uploads_->FindObjectUpload(name);
+            if (!current || current->phase != ObjectUploadPhase::RETIRED ||
+                (!current->upload_finished &&
+                 !CanForgetUncertainObject(*current)) ||
+                current->not_before_ms > ObjectNowMs())
+                return;
+            ObjectReplicaMutation mutation;
+            mutation.target = current->target;
+            if (current->upload_finished)
+                mutation.forget.push_back(name);
+            else
+                mutation.expired_forget = std::vector<std::string>{name};
+            auto appended = AppendOpLogWithDurableFinalize(
+                OpType::OBJECT_STORAGE_MUTATION, current->tenant_id,
+                current->key, EncodeObjectMutation(mutation),
+                [](const OpLogEntry&) {
+                    TestFailPoint::Wait("object_cleanup_forgotten");
+                });
+            if (!appended)
+                LOG(WARNING) << "Cannot persist object cleanup: "
+                             << toString(appended.error());
+        };
+        process();
+        {
+            std::lock_guard lock(object_storage_mutex_);
+            const auto current = object_pending_deadlines_.find(name);
+            // A concurrent completion/retirement has its own new deadline.
+            // Do not overwrite it with this older attempt's retry schedule.
+            // A duplicate notification can advance the log sequence without
+            // changing the work. It must not bypass a failed DELETE's backoff.
+            if (current != object_pending_deadlines_.end() &&
+                current->second.generation == generation) {
+                const auto delay =
+                    current->second.retired
+                        ? current->second.retry_delay_ms
+                        : object_storage_config_.cleanup_interval_ms;
+                const auto lease_deadline = current->second.lease_deadline;
+                SetObjectWorkLocked(
+                    name,
+                    std::max(current->second.run_at,
+                             BackgroundWorker::Clock::now() +
+                                 std::chrono::milliseconds(delay)),
+                    lease_deadline);
+                object_pending_deadlines_.at(name).retry_delay_ms = std::min(
+                    object_storage_config_.cleanup_max_backoff_ms, delay * 2);
+            }
+        }
+    }
+    SweepObjectStorageOrphans();
+    std::lock_guard lock(object_storage_mutex_);
+    UpdateObjectGcMetricsLocked();
+    ScheduleObjectWorkLocked();
+}
+
 tl::expected<void, ErrorCode> MasterService::RestoreObjectStorageLocked(
     const StandbyMetadataStore* source, const ObjectReplicaSnapshot* snapshot,
     size_t chunk_size) {
@@ -731,6 +975,8 @@ tl::expected<void, ErrorCode> MasterService::RestoreObjectStorageLocked(
         object_pending_deadlines_.clear();
         object_work_.clear();
         object_gc_records_.clear();
+        object_gc_scan_token_.clear();
+        object_gc_scan_at_ = BackgroundWorker::Clock::now();
         UpdateObjectGcMetricsLocked();
     }
     const auto now = ObjectNowMs();
