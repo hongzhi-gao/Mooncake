@@ -134,6 +134,10 @@ struct ObjectMetadata {
     // otherwise be distinguished from the current write.
     HeapOptional<PendingSoftPinAction> pending_soft_pin_action;
 
+    // Exact completion identity for writes crossing an object lifecycle
+    // boundary.
+    HeapOptional<ObjectWriteAttempt> object_storage_write_attempt;
+
     // Committed attribution only; protected by the key's lock.
     std::string session_id;
     struct PendingSessionTag {
