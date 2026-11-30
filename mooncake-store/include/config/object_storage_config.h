@@ -6,6 +6,8 @@
 
 namespace mooncake {
 
+enum class ObjectStorageWriteMode : uint8_t { SYNC };
+
 // Non-secret cluster configuration. Credentials remain process-local.
 struct ObjectReplicaTarget {
     std::string provider;
