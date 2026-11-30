@@ -11888,7 +11888,8 @@ MasterService::KvMediaMasks MasterService::KvMediaMasksForMetadata(
             if (complete && !replica.has_stale_local_disk_client()) {
                 masks.live |= KvEventPublisher::kMediumDisk;
             }
-        } else if (replica.is_disk_replica() || replica.is_dfs_replica()) {
+        } else if (replica.is_disk_replica() || replica.is_dfs_replica() ||
+                   replica.is_object_storage_replica()) {
             masks.retained |= KvEventPublisher::kMediumDisk;
             if (complete) {
                 masks.live |= KvEventPublisher::kMediumDisk;
