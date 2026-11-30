@@ -150,6 +150,8 @@ DEFINE_string(metrics_host,
 DEFINE_string(metrics_key_groups, "",
               "Break key count and value bytes down by key, e.g. "
               "\"kv:suffix:_k,state:prefix:state_\"; empty disables it");
+// KV 读租约默认 10,000 ms。对象覆盖后仍按租约保护旧对象；
+// 例如可显式传 --default_kv_lease_ttl=10s。
 DEFINE_string(default_kv_lease_ttl, kDefaultKvLeaseTtlFlagValue,
               "Default lease time for kv objects. Supports raw milliseconds "
               "or duration strings with ms, s, m, or h suffixes");
@@ -258,6 +260,7 @@ DEFINE_validator(nof_eviction_ratio, [](const char* flagname, double value) {
     }
     return true;
 });
+// Master HA 默认关闭。同步对象副本要求 true，使接任节点能找回对象写入状态。
 DEFINE_bool(enable_ha, false,
             "Enable high availability using the configured HA backend");
 DEFINE_bool(enable_offload, false, "Enable offload availability");
@@ -323,8 +326,10 @@ DEFINE_double(
 DEFINE_uint64(
     dynamic_replication_max_memory_replicas, 2,
     "Maximum MEMORY replicas allowed for one dynamically replicated key");
+// KV 事件发布默认关闭；开启后已完成的对象副本可在事件中通告为 disk。
 DEFINE_bool(enable_kv_events, false,
             "Enable RFC #1527 KV cache event publisher over ZMQ");
+// ZMQ PUB 监听地址，默认空。启用事件时按部署指定，例如 tcp://127.0.0.1:5557。
 DEFINE_string(kv_events_bind_endpoint, "",
               "ZMQ PUB bind endpoint for KV events, e.g. tcp://0.0.0.0:5557");
 DEFINE_string(kv_events_model_name, "",
@@ -349,8 +354,11 @@ DEFINE_bool(kv_events_emit_object_key, true,
 DEFINE_uint32(kv_events_queue_capacity, 65536,
               "Maximum pending KV events; oldest events are dropped when "
               "the queue is full (0 = unbounded)");
+// HA 后端默认 etcd。对象副本需要有序日志，支持 etcd 和 redis。
 DEFINE_string(ha_backend_type, "etcd",
               "HA backend type, e.g. etcd | redis | k8s");
+// etcd 领导租约默认 5 秒，范围 2 到 60 秒。它影响 Master 故障切换，
+// 与 default_kv_lease_ttl 保护旧对象的读租约是两回事。
 DEFINE_int64(ha_leader_lease_ttl_sec,
              mooncake::DEFAULT_MASTER_VIEW_LEASE_TTL_SEC,
              "Leadership lease TTL in seconds for the etcd HA backend. A "
@@ -365,11 +373,15 @@ DEFINE_validator(ha_leader_lease_ttl_sec, [](const char* flagname,
     }
     return true;
 });
+// Redis 模式需填写每个分片预期的副本数，默认 0 代表尚未配置。
 DEFINE_uint32(ha_redis_expected_replicas_per_shard, 0,
               "Expected replica membership per Redis shard; must be positive");
+// HA 后端连接串默认为空，启用 HA 后须有有效目标。
+// 仅 etcd 模式可在这里为空时读取旧的 etcd_endpoints。
 DEFINE_string(ha_backend_connstring, "",
               "HA backend connection string. If unset, only backend_type=etcd "
               "falls back to etcd_endpoints for backward compatibility");
+// 旧版 etcd 地址配置，默认为空，可用分号分隔多个地址。优先使用 ha_backend_connstring。
 DEFINE_string(
     etcd_endpoints, "",
     "Endpoints of ETCD server, separated by semicolon, required in HA mode");
@@ -398,16 +410,81 @@ DEFINE_uint32(
     "Consecutive NoF heartbeat failures required before unmounting a NoF "
     "segment");
 
+// 旧共享文件根目录，默认空。启用同步对象副本时必须留空。
 DEFINE_string(root_fs_dir, mooncake::DEFAULT_ROOT_FS_DIR,
               "Root directory for storage backend, used in HA mode");
 DEFINE_int64(global_file_segment_size,
              mooncake::DEFAULT_GLOBAL_FILE_SEGMENT_SIZE,
              "Size of global NFS/3FS segment in bytes");
+// 默认 mooncake_cluster。启用对象副本时需非空；共用桶的独立集群应使用不同 ID。
 DEFINE_string(cluster_id, mooncake::DEFAULT_CLUSTER_ID,
               "Cluster ID for the master service, used for kvcache persistence "
               "in HA mode");
 
+// 功能开关默认关闭。例如用 MinIO 验证时，需要同时配置 endpoint、bucket、
+// region 和 prefix，并满足 Master 的 HA 有序日志启动条件。
+// 默认 false。设为 true 开放对象副本能力，具体请求再通过 os_replica_num 选用。
+DEFINE_bool(enable_object_storage, false, "Enable synchronous object replicas");
+// 默认 s3，也可写 oss。对应适配器需已编译进当前可执行文件。
+DEFINE_string(object_storage_provider, "s3",
+              "Object service provider: s3 or oss");
+// 默认空，启用时必填。示例 http://127.0.0.1:9000；S3 地址应带协议且无路径。
+DEFINE_string(object_storage_endpoint, "", "Object service endpoint");
+// 默认空，启用时填目标桶名。例如 mooncake-test，不带对象 key。
+DEFINE_string(object_storage_bucket, "", "Object service bucket");
+// 默认空，启用时必填。用于请求签名，例如本地 MinIO 测试填 us-east-1。
+DEFINE_string(object_storage_region, "",
+              "Object service signing region; required when object replicas "
+              "are enabled");
+// 默认空，启用时必填。它限定桶内此部署使用的对象前缀，例如 review-demo。
+DEFINE_string(object_storage_prefix, "", "Immutable object namespace prefix");
+// 默认 false。为 true 时桶名放进 URL 路径；本地 MinIO 示例显式开启。
+DEFINE_bool(object_storage_path_style, false, "Use path-style object requests");
+// 两个额度控制不同的积压。pending 限制尚未结束的写入，GC 高水位限制
+// 等待回收的退役记录。例如已提交且仍可读的对象不会继续占用 pending。
+// 默认 10,000 条。未提交的对象写入占用名额，完成并可读的对象释放该名额。
+DEFINE_uint64(
+    object_storage_max_pending_records, 10000,
+    "Admission threshold for uncommitted uploads; retired cleanup records "
+    "have a separate GC budget");
+// 默认 268,435,456 字节（256 MiB）。在授权前检查整笔写入的大小。
+DEFINE_uint64(object_storage_max_object_bytes, 268435456,
+              "Maximum object size");
+// 默认 1,073,741,824 字节（1 GiB）。限制单客户端并发 PUT 使用的主机暂存。
+DEFINE_uint64(object_storage_max_staging_bytes, 1073741824,
+              "Maximum object staging bytes per client");
+// 默认 32 条。一轮 worker 最多处理这么多记录，积压到期记录可继续分批处理。
+DEFINE_uint64(object_storage_maintenance_batch_size, 32,
+              "Maximum pending records per worker callback; due backlog "
+              "continues in the next callback without an interval wait");
+// 默认 10,000 ms。作为清理初次重试和未完成对象复查的间隔。
+DEFINE_uint64(
+    object_storage_cleanup_interval_ms, 10000,
+    "Initial retry/recheck interval for failed deletions, unknown uploads and "
+    "unfinished writes; not a delay between healthy cleanup batches");
+
+// 默认 100,000 条。仅计退役记录，到达高水位后节流新增对象授权。
+DEFINE_uint64(object_storage_max_gc_records, 100000,
+              "Retired GC backlog high watermark; new object authorizations "
+              "are throttled above it");
+// 默认 86,400,000 ms。结果不确定的写入，在退役读保护之后继续保留这么久。
+DEFINE_uint64(object_storage_unknown_upload_retention_ms, 86400000,
+              "Retention after retirement read protection before handing "
+              "uncertain uploads to orphan GC");
+// 默认 86,400,000 ms。两轮完整孤儿扫描之间的间隔；非空游标会继续下一页。
+DEFINE_uint64(
+    object_storage_gc_scan_interval_ms, 86400000,
+    "Interval between complete orphan scans of this cluster namespace");
+// 默认 86,400,000 ms。LIST 的 LastModified 年龄至少达到这个值才可能删孤儿。
+DEFINE_uint64(object_storage_gc_min_object_age_ms, 86400000,
+              "Minimum backend LastModified age for orphan deletion");
+// 默认 3,600,000 ms。限制删除退避和失败孤儿扫描的等待，须不小于初始间隔。
+DEFINE_uint64(
+    object_storage_cleanup_max_backoff_ms, 3600000,
+    "Maximum retry delay for retired objects and failed orphan scans");
+
 // OpLog store configuration
+// 有序 OpLog 默认关闭。启用对象副本时置 true，将授权、提交和回收持久化。
 DEFINE_bool(enable_oplog, false,
             "Enable HA metadata replication through batch-record OpLog");
 DEFINE_bool(weight_management_oplog_capability_confirmed, false,
@@ -731,6 +808,62 @@ void InitMasterConf(const mooncake::DefaultConfig& default_config,
                             FLAGS_etcd_max_send_message_bytes);
     default_config.GetString("cluster_id", &master_config.cluster_id,
                              FLAGS_cluster_id);
+    // 配置文件键名与同名启动参数一致。这里先读文件，缺省取对应 flag 的值。
+    // 各字段的默认值、单位和生效条件见上面的参数定义。
+    default_config.GetBool("enable_object_storage",
+                           &master_config.object_storage.enabled,
+                           FLAGS_enable_object_storage);
+    default_config.GetString("object_storage_provider",
+                             &master_config.object_storage.target.provider,
+                             FLAGS_object_storage_provider);
+    default_config.GetString("object_storage_endpoint",
+                             &master_config.object_storage.target.endpoint,
+                             FLAGS_object_storage_endpoint);
+    default_config.GetString("object_storage_bucket",
+                             &master_config.object_storage.target.bucket,
+                             FLAGS_object_storage_bucket);
+    default_config.GetString("object_storage_region",
+                             &master_config.object_storage.target.region,
+                             FLAGS_object_storage_region);
+    default_config.GetString("object_storage_prefix",
+                             &master_config.object_storage.target.prefix,
+                             FLAGS_object_storage_prefix);
+    default_config.GetBool("object_storage_path_style",
+                           &master_config.object_storage.target.path_style,
+                           FLAGS_object_storage_path_style);
+    default_config.GetUInt64("object_storage_max_pending_records",
+                             &master_config.object_storage.max_pending_records,
+                             FLAGS_object_storage_max_pending_records);
+    default_config.GetUInt64("object_storage_max_object_bytes",
+                             &master_config.object_storage.max_object_bytes,
+                             FLAGS_object_storage_max_object_bytes);
+    default_config.GetUInt64("object_storage_max_staging_bytes",
+                             &master_config.object_storage.max_staging_bytes,
+                             FLAGS_object_storage_max_staging_bytes);
+    default_config.GetUInt64(
+        "object_storage_maintenance_batch_size",
+        &master_config.object_storage.maintenance_batch_size,
+        FLAGS_object_storage_maintenance_batch_size);
+    default_config.GetUInt64("object_storage_cleanup_interval_ms",
+                             &master_config.object_storage.cleanup_interval_ms,
+                             FLAGS_object_storage_cleanup_interval_ms);
+    default_config.GetUInt64("object_storage_max_gc_records",
+                             &master_config.object_storage.max_gc_records,
+                             FLAGS_object_storage_max_gc_records);
+    default_config.GetUInt64(
+        "object_storage_unknown_upload_retention_ms",
+        &master_config.object_storage.unknown_upload_retention_ms,
+        FLAGS_object_storage_unknown_upload_retention_ms);
+    default_config.GetUInt64("object_storage_gc_scan_interval_ms",
+                             &master_config.object_storage.gc_scan_interval_ms,
+                             FLAGS_object_storage_gc_scan_interval_ms);
+    default_config.GetUInt64("object_storage_gc_min_object_age_ms",
+                             &master_config.object_storage.gc_min_object_age_ms,
+                             FLAGS_object_storage_gc_min_object_age_ms);
+    default_config.GetUInt64(
+        "object_storage_cleanup_max_backoff_ms",
+        &master_config.object_storage.cleanup_max_backoff_ms,
+        FLAGS_object_storage_cleanup_max_backoff_ms);
     default_config.GetBool("enable_oplog", &master_config.enable_oplog,
                            FLAGS_enable_oplog);
     default_config.GetBool(
@@ -1235,6 +1368,102 @@ void LoadConfigFromCmdline(mooncake::MasterConfig& master_config,
         !conf_set) {
         master_config.cluster_id = FLAGS_cluster_id;
     }
+    // 没读配置文件时用命令行默认值。读过配置文件后，仅显式传入的命令行
+    // 参数覆盖对应字段。例如只传 --object_storage_bucket 时会保留文件里的 region。
+    if ((google::GetCommandLineFlagInfo("enable_object_storage", &info) &&
+         !info.is_default) ||
+        !conf_set)
+        master_config.object_storage.enabled = FLAGS_enable_object_storage;
+    if ((google::GetCommandLineFlagInfo("object_storage_provider", &info) &&
+         !info.is_default) ||
+        !conf_set)
+        master_config.object_storage.target.provider =
+            FLAGS_object_storage_provider;
+    if ((google::GetCommandLineFlagInfo("object_storage_endpoint", &info) &&
+         !info.is_default) ||
+        !conf_set)
+        master_config.object_storage.target.endpoint =
+            FLAGS_object_storage_endpoint;
+    if ((google::GetCommandLineFlagInfo("object_storage_bucket", &info) &&
+         !info.is_default) ||
+        !conf_set)
+        master_config.object_storage.target.bucket =
+            FLAGS_object_storage_bucket;
+    if ((google::GetCommandLineFlagInfo("object_storage_region", &info) &&
+         !info.is_default) ||
+        !conf_set)
+        master_config.object_storage.target.region =
+            FLAGS_object_storage_region;
+    if ((google::GetCommandLineFlagInfo("object_storage_prefix", &info) &&
+         !info.is_default) ||
+        !conf_set)
+        master_config.object_storage.target.prefix =
+            FLAGS_object_storage_prefix;
+    if ((google::GetCommandLineFlagInfo("object_storage_path_style", &info) &&
+         !info.is_default) ||
+        !conf_set)
+        master_config.object_storage.target.path_style =
+            FLAGS_object_storage_path_style;
+    if ((google::GetCommandLineFlagInfo("object_storage_max_pending_records",
+                                        &info) &&
+         !info.is_default) ||
+        !conf_set)
+        master_config.object_storage.max_pending_records =
+            FLAGS_object_storage_max_pending_records;
+    if ((google::GetCommandLineFlagInfo("object_storage_max_object_bytes",
+                                        &info) &&
+         !info.is_default) ||
+        !conf_set)
+        master_config.object_storage.max_object_bytes =
+            FLAGS_object_storage_max_object_bytes;
+    if ((google::GetCommandLineFlagInfo("object_storage_max_staging_bytes",
+                                        &info) &&
+         !info.is_default) ||
+        !conf_set)
+        master_config.object_storage.max_staging_bytes =
+            FLAGS_object_storage_max_staging_bytes;
+    if ((google::GetCommandLineFlagInfo("object_storage_maintenance_batch_size",
+                                        &info) &&
+         !info.is_default) ||
+        !conf_set)
+        master_config.object_storage.maintenance_batch_size =
+            FLAGS_object_storage_maintenance_batch_size;
+    if ((google::GetCommandLineFlagInfo("object_storage_cleanup_interval_ms",
+                                        &info) &&
+         !info.is_default) ||
+        !conf_set)
+        master_config.object_storage.cleanup_interval_ms =
+            FLAGS_object_storage_cleanup_interval_ms;
+    if ((google::GetCommandLineFlagInfo("object_storage_max_gc_records",
+                                        &info) &&
+         !info.is_default) ||
+        !conf_set)
+        master_config.object_storage.max_gc_records =
+            FLAGS_object_storage_max_gc_records;
+    if ((google::GetCommandLineFlagInfo(
+             "object_storage_unknown_upload_retention_ms", &info) &&
+         !info.is_default) ||
+        !conf_set)
+        master_config.object_storage.unknown_upload_retention_ms =
+            FLAGS_object_storage_unknown_upload_retention_ms;
+    if ((google::GetCommandLineFlagInfo("object_storage_gc_scan_interval_ms",
+                                        &info) &&
+         !info.is_default) ||
+        !conf_set)
+        master_config.object_storage.gc_scan_interval_ms =
+            FLAGS_object_storage_gc_scan_interval_ms;
+    if ((google::GetCommandLineFlagInfo("object_storage_gc_min_object_age_ms",
+                                        &info) &&
+         !info.is_default) ||
+        !conf_set)
+        master_config.object_storage.gc_min_object_age_ms =
+            FLAGS_object_storage_gc_min_object_age_ms;
+    if ((google::GetCommandLineFlagInfo("object_storage_cleanup_max_backoff_ms",
+                                        &info) &&
+         !info.is_default) ||
+        !conf_set)
+        master_config.object_storage.cleanup_max_backoff_ms =
+            FLAGS_object_storage_cleanup_max_backoff_ms;
     if ((google::GetCommandLineFlagInfo("enable_oplog", &info) &&
          !info.is_default) ||
         !conf_set) {
@@ -1568,6 +1797,19 @@ int main(int argc, char* argv[]) {
         loaded_default_config = &default_config;
     }
     LoadConfigFromCmdline(master_config, !conf_path.empty());
+    // 先合并启动参数与配置文件，再判断对象副本启用条件。region 需要 Master
+    // 显式指定，所以这里缺值时不会由客户端的 AWS_REGION 补齐。
+    if (master_config.object_storage.enabled && !master_config.enable_ha) {
+        LOG(ERROR) << "Object replicas require HA";
+        return 1;
+    }
+
+    if (master_config.object_storage.enabled &&
+        master_config.object_storage.target.region.empty()) {
+        LOG(ERROR) << "object_storage_region must be explicitly set when "
+                      "enable_object_storage=true";
+        return 1;
+    }
     try {
         master_config.metrics = mooncake::ResolveMetricsBootstrapConfig(
             loaded_default_config, GetMetricsBootstrapCommandLineOverrides());
@@ -1861,10 +2103,18 @@ int main(int argc, char* argv[]) {
                 << "RDMA RPC is disabled at compile time; using TCP RPC";
 #endif
         }
-        auto wrapped_master_service =
-            std::make_shared<mooncake::WrappedMasterService>(
-                mooncake::WrappedMasterServiceConfig(master_config, version),
-                metadata_server_ptr, http_metadata_remote_url);
+        std::shared_ptr<mooncake::WrappedMasterService> wrapped_master_service;
+        try {
+            wrapped_master_service =
+                std::make_shared<mooncake::WrappedMasterService>(
+                    mooncake::WrappedMasterServiceConfig(master_config,
+                                                         version),
+                    metadata_server_ptr, http_metadata_remote_url);
+        } catch (const std::exception& error) {
+            LOG(ERROR) << "Master service construction failed: "
+                       << error.what();
+            return 1;
+        }
         mooncake::MasterAdminServer admin_server(
             static_cast<uint16_t>(master_config.metrics.port),
             master_config.metrics.enabled, master_config.metrics.host);
