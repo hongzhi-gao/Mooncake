@@ -1,11 +1,45 @@
 #include "master_config.h"
 
 #include <gtest/gtest.h>
+#include <ylt/struct_pack.hpp>
 
 #include <limits>
 
 namespace mooncake::test {
 namespace {
+
+// 测试固定 NamespaceId 的具体字节布局。同一目标跨构建得到同一标识，
+// 否则客户端或恢复流程可能拒绝一份实际仍属于该目标的描述符。
+TEST(ObjectStorageConfigTest,
+     NamespaceMatchesTheReleaseWireFormatInEveryBuild) {
+    ObjectStorageConfig config;
+    config.target = {"s3",     "https://objects.example.com",
+                     "bucket", "region",
+                     "prefix", true};
+    const auto wire =
+        struct_pack::serialize<struct_pack::DISABLE_TYPE_INFO>(config.target);
+    EXPECT_EQ(config.NamespaceId(), std::string(wire.begin(), wire.end()));
+}
+
+// 只有启用对象副本才强制提供签名区域。例如旧部署保持开关关闭，
+// 不会因为配置文件缺少新增的 region 就无法启动。
+TEST(ObjectStorageConfigTest, RegionIsRequiredOnlyWhenEnabled) {
+    ObjectStorageConfig config;
+    EXPECT_TRUE(config.target.region.empty());
+    EXPECT_TRUE(config.Validate());
+    config.enabled = true;
+    config.target.endpoint = "https://objects.example.com";
+    config.target.bucket = "bucket";
+    config.target.prefix = "cluster";
+    for (const char* provider : {"s3", "oss"}) {
+        SCOPED_TRACE(provider);
+        config.target.provider = provider;
+        config.target.region.clear();
+        EXPECT_FALSE(config.Validate());
+        config.target.region = "cn-hangzhou";
+        EXPECT_TRUE(config.Validate());
+    }
+}
 
 TEST(RedisHaConfigTest, ReplicaCountSurvivesAllConfigAdapters) {
     MasterConfig master{};

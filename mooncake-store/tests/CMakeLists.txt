@@ -689,3 +689,11 @@ target_include_directories(hf3fs_resource_manager_test BEFORE
 target_link_libraries(hf3fs_resource_manager_test PRIVATE gtest gtest_main
                                                           pthread)
 add_test(NAME hf3fs_resource_manager_test COMMAND hf3fs_resource_manager_test)
+
+# 端到端测试的手动协议驱动，由 object_storage_e2e.py 调度。
+# 端到端脚本会启动这个协议驱动，用标准输入控制单条 RPC，
+# 可精确制造 Start、End 和 Revoke 之间的崩溃窗口。
+add_executable(object_storage_protocol_client
+               object_storage_protocol_client.cpp)
+target_link_libraries(object_storage_protocol_client PRIVATE mooncake_store
+                                                             glog::glog)
