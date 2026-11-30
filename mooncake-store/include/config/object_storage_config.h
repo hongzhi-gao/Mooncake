@@ -6,6 +6,8 @@
 
 namespace mooncake {
 
+enum class ObjectStorageWriteMode : uint8_t { SYNC };
+
 // Non-secret cluster configuration. Credentials remain process-local.
 // 例如两个进程都指向同一个 MinIO endpoint、bucket 和 prefix，就能
 // 使用同一命名空间。各进程可以分别加载自己的访问凭据。
